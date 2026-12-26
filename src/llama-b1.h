@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -178,7 +179,7 @@ public:
     static int64_t nano_min_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_MIN_TOKENS");
         const int64_t v = value && *value ? std::atoll(value) : 512;
-        return std::max<int64_t>(256, v);
+        return std::max<int64_t>(64, v);
     }
     static int64_t nano_mu_min_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_MU_MIN_TOKENS");
@@ -343,6 +344,20 @@ public:
     void set_small_card(bool value) { small_card = value; }
     bool small_card = false;
     void set_ffn_enabled(bool enabled) { ffn_requested = enabled; }
+    // Experts that the context MoE cache keeps on the card during this call: the streamer copies them from their bank
+    // instead of over PCIe. The function returns the slot of every expert of a host tensor, its bank and the number of
+    // kept slots (llama_moe_cache::kept_slots), or null. Set it before start_streaming(); end() clears it.
+    using kept_slots_fn = std::function<const int32_t * (const ggml_tensor *, ggml_tensor **, int32_t *)>;
+    void set_kept_slots(kept_slots_fn fn) { kept_slots = std::move(fn); }
+    bool reads_kept_slots() const { return (bool) kept_slots; }
+    // End of the run that starts at expert x: kept experts in consecutive bank slots, or experts that are not kept.
+    static int64_t kept_run_end(const int32_t * slots, int32_t n_keep, int64_t x, int64_t n_expert) {
+        const auto is_kept = [&](int64_t i) { return slots[i] >= 0 && slots[i] < n_keep; };
+        const bool kept = is_kept(x);
+        int64_t end = x + 1;
+        while (end < n_expert && is_kept(end) == kept && (!kept || slots[end] == slots[end - 1] + 1)) { ++end; }
+        return end;
+    }
     // VRAM the plan must leave free beyond its keep, for scratch measured only after a plan exists (the legacy layer graph)
     void set_extra_keep(size_t bytes) { extra_keep = bytes; }
     size_t extra_keep = 0;
@@ -515,6 +530,9 @@ private:
     ggml_backend_t      backend_gpu  = nullptr;
     ggml_backend_dev_t  dev          = nullptr;
     ggml_backend_t      backend_copy = nullptr;
+    ggml_backend_t       backend_kept = nullptr; // own stream for the device copies of kept experts, beside the uploads
+    ggml_backend_event_t ev_kept      = nullptr; // the kept experts of the current step are in their slot
+    kept_slots_fn        kept_slots;
     ggml_backend_buffer_type_t buft_dev = nullptr;
     bool init_ok = false;
 
@@ -611,6 +629,15 @@ private:
         size_t       len      = 0;
     };
 
+    // consecutive experts that the context MoE cache still holds on the device
+    struct kept_run {
+        ggml_tensor * bank;
+        int32_t       slot;
+        int32_t       n;
+        region *      dst;
+        size_t        dst_offs;
+    };
+
     size_t piece_bytes = 16u << 20;
     int    n_workers   = 8;
     // [PREFILLFAST] LLAMA_B1_DIRECT=1: the pinned expert arena is already page-locked, so arena pieces go straight
@@ -652,7 +679,8 @@ private:
     void release_plan();
     void stop_threads();
     bool tensor_streamed(int il, const exps_tensor & e) const;
-    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file) const;
+    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
+            std::vector<kept_run> * kept = nullptr) const;
     bool run_pieces(std::vector<piece> && ps);
     void restore_step(int k);
 };
