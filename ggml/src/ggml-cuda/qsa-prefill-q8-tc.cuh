@@ -6,6 +6,7 @@
 // QSA sparse attention indexer for Q8_0 and Q4_0 block-32 keys (d=128, 4 blocks/key),
 // with optional orthogonal 128-point Walsh-Hadamard transform (WHT-128).
 // Kill switches: GGML_CUDA_QSA_Q8_TC=0 (disables both Q8_0 and Q4_0), GGML_CUDA_QSA_Q4_TC=0 (Q4_0 only).
+// GGML_CUDA_QSA_PREFILL_FAST=0 selects the previous Q8_0 prefill kernel (same scores, slower).
 // Optional 1-pass Q8 ablation knob: GGML_CUDA_QSA_Q8_TC_SINGLE=1 (default 0 = split-INT8 Q, ~2e-11 NMSE).
 
 bool ggml_cuda_qsa_q8_tc_enabled();
@@ -19,6 +20,9 @@ bool ggml_cuda_qsa_q8_tc_supports_rot(int device, const ggml_tensor * dst);
 bool ggml_cuda_qsa_prefill_q8_tc_try(
         ggml_backend_cuda_context & ctx,
         ggml_tensor               * dst);
+
+// Launches of the streaming Q8_0 prefill kernel (GGML_CUDA_QSA_PREFILL_FAST, default on). For tests.
+uint64_t ggml_cuda_qsa_prefill_fast_launches();
 
 // Streaming DP4A decode indexer for (n_embd=128, n_head=4, eff_k_type=Q8_0|Q4_0, 1<=n_batch<=8).
 // Supports direct-gather Q8_0 (krows != nullptr) and contiguous Q8_0/Q4_0 K tensors (krows == nullptr).

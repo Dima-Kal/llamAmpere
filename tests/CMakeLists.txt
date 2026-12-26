@@ -1790,4 +1790,9 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     llama_build_and_test(test-cuda-nano-qsa-t1.cpp LABEL cuda LINK ggml ggml-cuda)
     target_include_directories(test-cuda-nano-qsa-t1 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     set_tests_properties(test-cuda-nano-qsa-t1 PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Bit-exact parity of the streaming Q8_0 prefill indexer (GGML_CUDA_QSA_PREFILL_FAST), up to 491,520 keys
+    llama_build_and_test(test-cuda-qsa-prefill.cpp LABEL cuda LINK ggml ggml-cuda)
+    target_include_directories(test-cuda-qsa-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_tests_properties(test-cuda-qsa-prefill PROPERTIES SKIP_RETURN_CODE 77)
 endif()
