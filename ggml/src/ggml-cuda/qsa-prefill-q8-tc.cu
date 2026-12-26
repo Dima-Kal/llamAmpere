@@ -3,11 +3,13 @@
 // with optional orthogonal 128-point Walsh-Hadamard transform (WHT-128).
 //
 // Kill switches: GGML_CUDA_QSA_Q8_TC=0 (disables both Q8_0 and Q4_0), GGML_CUDA_QSA_Q4_TC=0 (Q4_0 only).
+// GGML_CUDA_QSA_PREFILL_FAST=0 sends Q8_0 prefill back to qsa_prefill_q8_tc_kernel (same scores, slower).
 // Ablation knob: GGML_CUDA_QSA_Q8_TC_SINGLE=1 uses 1-pass int8 Q instead of split-INT8 Q (default 0).
 
 #include "qsa-prefill-q8-tc.cuh"
 #include "nano-qsa-imma.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -42,7 +44,18 @@ static bool q8tc_single_pass_enabled() {
     return on;
 }
 
+// Read at each launch, for A/B tests.
+[[maybe_unused]] static bool qsa_prefill_fast_enabled() {
+    return !q8tc_env_is_off(std::getenv("GGML_CUDA_QSA_PREFILL_FAST"));
+}
+
+static std::atomic<uint64_t> g_qsa_prefill_fast_launches{0};
+
 } // namespace
+
+uint64_t ggml_cuda_qsa_prefill_fast_launches() {
+    return g_qsa_prefill_fast_launches.load(std::memory_order_relaxed);
+}
 
 bool ggml_cuda_qsa_q8_tc_enabled() {
     static const bool on = [] {
@@ -771,6 +784,351 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
 }
 
 // =================================================================================================
+// Part 1b: Streaming prefill indexer for contiguous Q8_0 keys without rotation (GGML_CUDA_QSA_PREFILL_FAST)
+// =================================================================================================
+// Same integer products and float order as qsa_prefill_q8_tc_kernel, so the scores are bit-identical. What differs:
+//   - a CTA quantizes its 16 tokens once and then streams kp * 64 keys, instead of 128
+//   - cp.async copies the packed key rows of the next tile while the current one is scored
+//   - rows stay packed: blocks 0 and 2 start two bytes into a word, so their queries are rotated by two bytes instead
+//   - queries are stored as MMA fragments, two 16 byte loads per lane for a 16-row fragment (high and low bytes)
+//   - the MMA accumulates onto the bits of 1.5 * 2^23, which turns the int32 to float conversion into one subtraction
+//   - the sum over 4 heads scatters the keys over the lanes, so 16 lanes write one 128 byte line
+//     (this needs an even n_kv: pairs of scores are written at once)
+// SMEM is 37 KB: 2 CTAs per SM.
+constexpr int QSA_FAST_TOKENS = 16;
+constexpr int QSA_FAST_KEYS   = 64;
+constexpr int QSA_FAST_ROW    = 136; // 4 blocks: half scale, 32 key bytes
+constexpr int QSA_FAST_PITCH  = 36;  // words per key row in SMEM, conflict-free reads
+
+static __device__ __forceinline__ void qsa_fast_mma(float (&d)[4], const uint4 a, const uint32_t b0, const uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // |sum| <= 32 * 127 * 128 < 2^22, so magic + sum is the exact float 12582912 + sum
+    const int magic = 0x4B400000;
+    int r[4];
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(magic));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        d[i] = __int_as_float(r[i]) - 12582912.0f;
+    }
+#else
+    GGML_UNUSED_VARS(d, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// FP32 rescoring of one 16-token x 64-key tile with a non-finite query or key scale. Called by all 128 threads.
+static __device__ __noinline__ void qsa_fast_nonfinite_fallback(
+        const char * q_base, const size_t nbq1, const size_t nbq2,
+        const char * k_base, const char * m_base, const size_t nbm1, const bool mrange,
+        char * dst_base, const size_t nb1, const int t_count, const int start_kv, const int n_kv,
+        const float (*s_w)[4], float * s_qtmp) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    for (int lt = 0; lt < t_count; ++lt) {
+        ((float4 *) (s_qtmp + warp * 128))[tid & 31] = ((const float4 *) (q_base + lt * nbq2 + warp * nbq1))[tid & 31];
+        __syncthreads();
+        const int i_kv = start_kv + tid;
+        if (tid < QSA_FAST_KEYS && i_kv < n_kv) {
+            const block_q8_0 * k_blks = (const block_q8_0 *) (k_base + (size_t) i_kv * QSA_FAST_ROW);
+            float score = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                float dot = 0.0f;
+                for (int b = 0; b < 4; ++b) {
+                    const float dk = __half2float(k_blks[b].d);
+                    for (int e = 0; e < 32; ++e) {
+                        dot = fmaf(dk * (float) k_blks[b].qs[e], s_qtmp[h * 128 + b * 32 + e], dot);
+                    }
+                }
+                score += fmaxf(dot, 0.0f) * s_w[lt][h];
+            }
+            ((float *) (dst_base + lt * nb1))[i_kv] =
+                q8tc_add_mask(score, q8tc_mask_val((const half *) (m_base + lt * nbm1), i_kv, mrange));
+        }
+        __syncthreads();
+    }
+}
+
+template <bool mrange>
+static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
+        const char  * __restrict__ Q,
+        const char  * __restrict__ K,
+        const char  * __restrict__ W,
+        const char  * __restrict__ M,
+        char        * __restrict__ dst,
+        const int                  n_batch,
+        const int                  n_kv,
+        const int                  kp,
+        const size_t               nb1,
+        const size_t               nb3,
+        const size_t               nbq1,
+        const size_t               nbq2,
+        const size_t               nbq3,
+        const size_t               nbk3,
+        const size_t               nbw1,
+        const size_t               nbw3,
+        const size_t               nbm1,
+        const size_t               nbm3,
+        const int64_t              nem3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g    = lane >> 2;
+    const int c    = lane & 3;
+
+    __shared__ __align__(16) uint32_t s_q[4][4][32][8]; // [16-row group][block][lane][4 high words, 4 low words]
+    __shared__ __align__(16) uint32_t s_k[2][QSA_FAST_KEYS][QSA_FAST_PITCH];
+    __shared__ __align__(8)  float    s_dq[4][4][8][2]; // [16-row group][block][row g, row g + 8]
+    __shared__ __align__(8)  float    s_dk[4][QSA_FAST_KEYS];
+    __shared__ float s_w[QSA_FAST_TOKENS][4];
+    __shared__ int   s_range[QSA_FAST_TOKENS][2];
+
+    // All token tiles of a key chunk are launched together: up to 5% faster at 483K keys than chunk by chunk per token tile.
+    const int64_t lin     = (int64_t) blockIdx.x + (int64_t) blockIdx.y * (int64_t) gridDim.x;
+    const int     tile0   = (int) (lin / gridDim.y) * kp;
+    const int64_t batch0  = (lin % gridDim.y) * QSA_FAST_TOKENS;
+    const int     t_count = (int) min((int64_t) QSA_FAST_TOKENS, n_batch - batch0);
+    const size_t  stream  = blockIdx.z;
+
+    const char * q_base   = Q + stream * nbq3 + batch0 * nbq2;
+    const char * k_base   = K + stream * nbk3;
+    const char * w_base   = W + stream * nbw3 + batch0 * nbw1;
+    const char * m_base   = M + (stream % nem3) * nbm3 + batch0 * nbm1;
+    char *       dst_base = dst + stream * nb3 + batch0 * nb1;
+
+    if (tid < QSA_FAST_TOKENS * 4) {
+        const int  lt    = tid >> 2;
+        const bool valid = lt < t_count;
+        s_w[lt][c] = valid ? ((const float *) (w_base + lt * nbw1))[c] : 0.0f;
+        if (c < 2) {
+            s_range[lt][c] = !valid ? 0 : mrange ? ((const int *) (m_base + lt * nbm1))[c] : c * n_kv;
+        }
+    }
+    __syncthreads();
+
+    // Tiles [live0, live1) hold keys that some token may see. The others only get -inf.
+    int kmin = n_kv, kmax = 0;
+    for (int lt = 0; lt < QSA_FAST_TOKENS; ++lt) {
+        const int lo = max(s_range[lt][0], 0);
+        const int hi = min(s_range[lt][1], n_kv);
+        if (lo < hi) {
+            kmin = min(kmin, lo);
+            kmax = max(kmax, hi);
+        }
+    }
+    const int tile1 = min(tile0 + kp, (n_kv + QSA_FAST_KEYS - 1) / QSA_FAST_KEYS);
+    const int live0 = kmin < kmax ? min(max(tile0, kmin / QSA_FAST_KEYS), tile1) : tile1;
+    const int live1 = max(live0, min(tile1, (kmax + QSA_FAST_KEYS - 1) / QSA_FAST_KEYS));
+
+    for (int tile = tile0; tile < tile1; ++tile) {
+        if (tile >= live0 && tile < live1) {
+            continue;
+        }
+        const int kv = tile * QSA_FAST_KEYS + (tid & 15) * 4;
+        for (int lt = tid >> 4; lt < t_count; lt += 8) {
+            float * d = (float *) (dst_base + lt * nb1);
+            for (int j = 0; j < 4; ++j) {
+                if (kv + j < n_kv) {
+                    d[kv + j] = -INFINITY;
+                }
+            }
+        }
+    }
+    if (live0 >= live1) {
+        return;
+    }
+
+    const auto copy_tile = [&](const int tile) {
+        if (tile < live1) {
+            uint32_t *   sk     = &s_k[tile & 1][0][0];
+            const char * src    = k_base + (size_t) tile * (QSA_FAST_KEYS * QSA_FAST_ROW);
+            const int    n_copy = min(QSA_FAST_KEYS, n_kv - tile * QSA_FAST_KEYS) * (QSA_FAST_ROW / 8);
+#pragma unroll
+            for (int i0 = 0; i0 < QSA_FAST_KEYS * (QSA_FAST_ROW / 8); i0 += 128) {
+                const int i = i0 + tid;
+                if (i < n_copy) {
+                    uint32_t * d = sk + (i / (QSA_FAST_ROW / 8)) * QSA_FAST_PITCH + (i % (QSA_FAST_ROW / 8)) * 2;
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
+                        :: "r"((uint32_t) __cvta_generic_to_shared(d)), "l"(src + i * 8) : "memory");
+                }
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    copy_tile(live0);
+
+    // Load and quantize the 64 query rows. A warp owns one 16-row group and requests all rows before it uses the first.
+    bool q_nonfinite = false;
+    {
+        float4 qv[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int r  = warp * 16 + i;
+            const int lt = r >> 2;
+            qv[i] = lt < t_count ? ((const float4 *) (q_base + lt * nbq2 + (r & 3) * nbq1))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        const int b    = lane >> 3;
+        const int word = lane & 7;
+        const int prev = (lane & ~7) | ((word + 7) & 7);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            uint32_t hi, lo;
+            float    dq;
+            q_nonfinite |= q8tc_quant_q_row_warp<false>(qv[i], lane, hi, lo, dq);
+            const uint32_t hi_prev = __shfl_sync(0xffffffffu, hi, prev);
+            const uint32_t lo_prev = __shfl_sync(0xffffffffu, lo, prev);
+            if ((b & 1) == 0) {
+                hi = __funnelshift_r(hi_prev, hi, 16);
+                lo = __funnelshift_r(lo_prev, lo, 16);
+            }
+            uint32_t * f = &s_q[warp][b][(i & 7) * 4 + (word & 3)][(word >> 2) * 2 + (i >> 3)];
+            f[0] = hi;
+            f[4] = lo;
+            if (word == 0) {
+                s_dq[warp][b][i & 7][i >> 3] = dq;
+            }
+        }
+    }
+    const bool any_q_nonfinite = __syncthreads_or(q_nonfinite) != 0;
+
+    // A warp scores rows m0 * 16 .. + 31 against keys wk .. wk + 31 of each tile.
+    const int m0 = (warp & 1) * 2;
+    const int wk = (warp >> 1) * 32;
+    float w[2][2];
+    int   lo[2][2], hi[2][2];
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = (m0 + m) * 16 + h * 8 + g;
+            w [m][h] = s_w[row >> 2][row & 3];
+            lo[m][h] = s_range[row >> 2][0];
+            hi[m][h] = s_range[row >> 2][1];
+        }
+    }
+
+    for (int tile = live0; tile < live1; ++tile) {
+        const int start_kv = tile * QSA_FAST_KEYS;
+        uint32_t (*sk)[QSA_FAST_PITCH] = s_k[tile & 1];
+
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads(); // this tile has arrived, and every warp is done with the previous one
+        copy_tile(tile + 1);
+
+        // Per key and pair of blocks: unpack two scales and join the split first word of the even block.
+        bool k_nonfinite = false;
+        {
+            const int      key = tid >> 1;
+            const int      p   = tid & 1;
+            uint32_t *     kw  = sk[key] + p * 17;
+            const uint32_t w0  = kw[0];
+            const uint32_t w8  = kw[8];
+            const uint16_t u0  = (uint16_t) (w0 & 0xffffu);
+            const uint16_t u1  = (uint16_t) (w8 >> 16);
+            half h0, h1;
+            memcpy(&h0, &u0, sizeof(h0));
+            memcpy(&h1, &u1, sizeof(h1));
+            const float d0 = __half2float(h0);
+            const float d1 = __half2float(h1);
+            k_nonfinite = start_kv + key < n_kv && (!isfinite(d0) || !isfinite(d1));
+            kw[0] = (w0 & 0xffff0000u) | (w8 & 0xffffu);
+            s_dk[p * 2    ][key] = d0;
+            s_dk[p * 2 + 1][key] = d1;
+        }
+        if (__syncthreads_or(any_q_nonfinite || k_nonfinite)) {
+            qsa_fast_nonfinite_fallback(q_base, nbq1, nbq2, k_base, m_base, nbm1, mrange, dst_base, nb1,
+                t_count, start_kv, n_kv, s_w, (float *) sk);
+            continue;
+        }
+
+        // After the sum over heads, this lane owns keys key and key + 1 of its 4 tokens.
+        const int key = start_kv + wk + 8 * (g & 3) + 2 * c;
+        half mask[2][2][2];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = i >> 2, h = (i >> 1) & 1, j = i & 1;
+            const int lt = ((m0 + m) * 16 + h * 8 + g) >> 2;
+            mask[m][h][j] = !mrange && lt < t_count && key < n_kv ? ((const half *) (m_base + lt * nbm1))[key + j] : half{};
+        }
+
+        float acc[2][4][4];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            acc[i >> 4][(i >> 2) & 3][i & 3] = 0.0f;
+        }
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int kword = (b >> 1) * 17 + (b & 1) * 9 + c;
+            uint4  ah[2], al[2];
+            float2 dq[2];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const uint4 * f = (const uint4 *) s_q[m0 + m][b][lane];
+                ah[m] = f[0];
+                al[m] = f[1];
+                dq[m] = *(const float2 *) s_dq[m0 + m][b][g];
+            }
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint32_t b0 = sk[wk + 8 * n + g][kword];
+                const uint32_t b1 = sk[wk + 8 * n + g][kword + 4];
+                const float2   dk = *(const float2 *) &s_dk[b][wk + 8 * n + 2 * c];
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    float dh[4], dl[4];
+                    qsa_fast_mma(dh, ah[m], b0, b1);
+                    qsa_fast_mma(dl, al[m], b0, b1);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float d = fmaf(Q8TC_INV_254, dl[j], dh[j]);
+                        acc[m][n][j] = fmaf(d * (j < 2 ? dq[m].x : dq[m].y), (j & 1) ? dk.y : dk.x, acc[m][n][j]);
+                    }
+                }
+            }
+        }
+
+        // ReLU, weight and sum over the 4 heads. Each step sends half of the keys to the partner lane.
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float s[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float v[4], a[2];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        v[n] = fmaxf(acc[m][n][2 * h + j], 0.0f) * w[m][h];
+                    }
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const float send = (g & 1) ? v[2 * k] : v[2 * k + 1];
+                        a[k] = ((g & 1) ? v[2 * k + 1] : v[2 * k]) + __shfl_xor_sync(0xffffffffu, send, 4);
+                    }
+                    s[j] = ((g & 2) ? a[1] : a[0]) + __shfl_xor_sync(0xffffffffu, (g & 2) ? a[0] : a[1], 8);
+                    if (mrange) {
+                        s[j] = key + j >= lo[m][h] && key + j < hi[m][h] ? s[j] + 0.0f : -INFINITY;
+                    } else {
+                        s[j] = q8tc_add_mask(s[j], __half2float(mask[m][h][j]));
+                    }
+                }
+                const int lt = ((m0 + m) * 16 + h * 8 + g) >> 2;
+                if (lt < t_count && key < n_kv) {
+                    *(float2 *) ((float *) (dst_base + lt * nb1) + key) = make_float2(s[0], s[1]);
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_batch, n_kv, kp, nb1, nb3, nbq1, nbq2, nbq3, nbk3, nbw1, nbw3, nbm1, nbm3, nem3);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// =================================================================================================
 // Part 2: Streaming DP4A Q8_0 / Q4_0 Decode QSA Indexer (n_embd=128, n_head=4, 1<=n_batch<=8)
 // =================================================================================================
 // Streams 136 B/key (Q8_0) or 72 B/key (Q4_0) keys via __ldcs (1.88x / 3.56x less VRAM bandwidth than F16's 256 B/key),
@@ -1173,6 +1531,29 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         GGML_LOG_WARN("[QSA-Q8-TC] Ampere INT8 TC (m16n8k32.s8) prefill indexer engaged (type=%s, n_batch=%lld, n_kv=%lld, rot=%d, single=%d, mrange=%d)\n",
             ggml_type_name(k->type), (long long) n_batch, (long long) n_kv, rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0);
+    }
+
+    if (k->type == GGML_TYPE_Q8_0 && !rotate && !single_pass && n_kv < (1 << 30) && n_batch < (1 << 30) &&
+            k->nb[2] == QSA_FAST_ROW && (((uintptr_t) k->data | k->nb[3]) & 7u) == 0u && n_kv % 2 == 0 &&
+            (((uintptr_t) dst->data | dst->nb[1] | dst->nb[3]) & 7u) == 0u && qsa_prefill_fast_enabled()) {
+        // Longer key chunks amortize the query stage. 128 or more CTAs keep all 68 SMs of an RTX 3080 busy (2 per SM).
+        const int64_t n_tiles = (n_kv + QSA_FAST_KEYS - 1) / QSA_FAST_KEYS;
+        const int64_t kp      = std::clamp<int64_t>(n_tiles * n_batch_tiles * n_stream / 128, 2, 32);
+        const dim3 grid_fast((unsigned) ((n_tiles + kp - 1) / kp), (unsigned) n_batch_tiles, (unsigned) n_stream);
+        g_qsa_prefill_fast_launches.fetch_add(1, std::memory_order_relaxed);
+        const auto launch = [&](auto mrange_tag) {
+            qsa_prefill_q8_fast_kernel<decltype(mrange_tag)::value><<<grid_fast, 128, 0, ctx.stream()>>>(
+                (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data,
+                (char *) dst->data, (int) n_batch, (int) n_kv, (int) kp, dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3]);
+        };
+        if (mrange) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
     }
 
     const dim3 grid((unsigned) n_kv_tiles, (unsigned) n_batch_tiles, (unsigned) n_stream);
