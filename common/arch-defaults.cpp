@@ -217,6 +217,7 @@ R"ARCHJSON(
         {"env": "LLAMA_NANO_B1_MU",               "off": "0", "legacy_off": true, "why": "layer-major prefill with -np > 1: one reading slot at a time, passes of <= 16384 tokens while others generate; =0 or LLAMA_DEFAULTS=legacy off"},
         {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "legacy_off": true, "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_B1_CKPT_IN_PASS",          "off": "0", "legacy_off": true, "why": "capture near-end prompt checkpoint (n_tokens - n_ubatch - 4) inside single B1 prefill pass (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_B1_CKPT_GRID",             "off": "0", "legacy_off": true, "why": "in-call seal-grid checkpoints for text prompts with --mmproj loaded and for calls that start off the grid (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "apply_env": [
