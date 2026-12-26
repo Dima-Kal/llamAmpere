@@ -1573,7 +1573,8 @@ struct llm_graph_params {
     // set after construction, so it stays last
     bool is_reserve = false;
     const llm_b1_ffn * b1_ffn = nullptr;
-    int b1_ffn_phase = 0; // 1: attention/router, 2: packed experts, 3: residual combine
+    int b1_ffn_phase = 0; // 1: attention/router, 2: packed experts, 3: residual combine, 4: one-layer FFN (qwen4exp)
+                          // sparse Nano prefill: 5: router, 6: attention, 7: experts
     llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
     // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;

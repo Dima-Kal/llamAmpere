@@ -645,6 +645,10 @@ void llama_b1::release_plan() {
     carry_host = false;
     carry_async = false;
     one_slot = false;
+    sparse = false;
+    routes.clear();
+    need.clear();
+    n_need = 0;
     if (fresh_buf) {
         ggml_backend_buffer_free(fresh_buf);
         fresh_buf = nullptr;
@@ -717,6 +721,39 @@ size_t llama_b1::scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t
         bytes += 2 * b1_align_up(role, align);
     }
     return bytes;
+}
+
+bool llama_b1::sparse_supported() const {
+    if (model.arch != LLM_ARCH_NEMOCHONK || !layers[n_layer - 1].tensors.empty() || model.hparams.n_expert == 0) {
+        return false; // the final range must stay dense: it runs outside the layer-major loop
+    }
+    const ggml_tensor * latent = nullptr;
+    for (int il = 0; il < n_layer; ++il) {
+        if (layers[il].tensors.empty()) {
+            continue;
+        }
+        const auto & l = model.layers[il];
+        // layer 0 makes the carry its router would read
+        if (il == 0 || !l.hc_moe_read || !l.ffn_pre_exp_norm || !l.ffn_norm || !l.ffn_gate_inp || !l.ffn_latent_down ||
+                l.has_moe_bucket_split() || l.ffn_exps_hot_map ||
+                model.hparams.n_expert_used(il) != model.hparams.n_expert_used_max()) {
+            return false;
+        }
+        latent = latent ? latent : l.ffn_latent_down;
+        if (l.ffn_latent_down->ne[1] != latent->ne[1]) {
+            return false;
+        }
+        for (int ti : layers[il].tensors) {
+            const ggml_tensor * t = exps[ti].t;
+            // quantized CUDA kernels read rows in blocks of 256 values: a partial block would reach into the next expert,
+            // which the sparse plan may leave unwritten
+            if (t->ne[0] % 256 != 0 || t->ne[2] != (int64_t) model.hparams.n_expert || t->ne[3] != 1 ||
+                    exps[ti].nbytes != t->nb[1] * t->ne[1] * t->ne[2]) {
+                return false;
+            }
+        }
+    }
+    return latent != nullptr;
 }
 
 bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_req, size_t lend_cap, bool final_home, size_t * borrow_bytes, bool defer_streaming) {
@@ -850,6 +887,18 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     for (size_t role : role_max) {
         step_slot_bytes += b1_align_up(role, align);
     }
+    // sparse plan: latent expert input, expert ids and weights of every ubatch
+    size_t n_latent = 0;
+    const size_t n_used = model.hparams.n_expert_used_max();
+    size_t route_bytes = 0;
+    if (sparse_requested) {
+        for (int il = 0; il < n_layer && n_latent == 0; ++il) {
+            n_latent = layers[il].tensors.empty() ? 0 : model.layers[il].ffn_latent_down->ne[1];
+        }
+        for (uint32_t n : ub_n) {
+            route_bytes += b1_align_up(n * n_latent * sizeof(float), align) + 2 * b1_align_up(n * n_used * sizeof(float), align);
+        }
+    }
     bool   found = false;
     size_t g_sel = 0;
     std::vector<int> lent_sel;
@@ -878,6 +927,9 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                 }
                 items.push_back(b1_align_up((size_t) tokens * n_embd * n_hc * sizeof(float), align));
             }
+        }
+        if (sparse) {
+            items.push_back(route_bytes);
         }
 
         size_t ffn_bytes = 0;
@@ -973,11 +1025,21 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         host_carry_total += b1_align_up((size_t) n * n_embd * n_hc * sizeof(float), host_align);
     }
 
+    // A sparse layer waits for its router, so a second expert slot would stay empty: use one and all carries in VRAM.
+    if (sparse_requested && g_max == nub && host_carry_mode < 2) {
+        one_slot = sparse = true;
+        if (try_group(nub)) {
+            g_fit = nub;
+        } else {
+            one_slot = sparse = false;
+        }
+    }
+
     // For Nano wide-residual (3 x n_embd F32 = 36 KiB/tok), VRAM macro-chunking (>= 16K tok/pass)
     // eliminates ~2.09 MB/tok of carry PCIe traffic and needs 0 pinned host carry RAM.
     // Fall back to bounded async host carry when free VRAM cannot fit >= 16K tok alongside 2 expert slots,
     // or when LLAMA_B1_HOST_CARRY=2 explicitly forces host carry.
-    if (nano_prefill && nub > 1) {
+    if (g_fit == 0 && nano_prefill && nub > 1) {
         size_t vram_g_fit = 0;
         std::tuple<size_t, std::vector<int>, std::vector<std::pair<int, size_t>>,
                 std::vector<std::pair<char *, std::pair<ggml_backend_buffer_t, size_t>>>, size_t> vram_best;
@@ -1050,7 +1112,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             g_fit = vram_g_fit;
             std::tie(g_sel, lent_sel, place_sel, regs_sel, fresh_sel) = vram_best;
         }
-    } else if (host_carry_mode > 0 && nub > 1) {
+    } else if (g_fit == 0 && host_carry_mode > 0 && nub > 1) {
         if (host_carry_mode < 2 && try_group(g_max)) {
             g_fit = g_max;
         } else {
@@ -1273,6 +1335,22 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             }
         } else if (i < n_slot_items + carry_place.size()) {
             carry_place[i - n_slot_items] = p;
+        } else {
+            size_t offs = p.offs;
+            auto make = [&](ggml_type type, int64_t d0, int64_t d1, int64_t d2, size_t bytes) {
+                ggml_tensor * t = ggml_new_tensor_3d(ctx_meta, type, d0, d1, d2);
+                t->buffer = regions[p.region].buf;
+                t->data   = regions[p.region].base + offs;
+                offs += b1_align_up(bytes, align);
+                return t;
+            };
+            for (uint32_t n : ub_n) {
+                auto r = std::make_unique<llm_b1_ffn>();
+                r->input   = make(GGML_TYPE_F32, n_latent, n, 1, n * n_latent * sizeof(float));
+                r->ids     = make(GGML_TYPE_I32, n_used, n, 1, n * n_used * sizeof(int32_t));
+                r->weights = make(GGML_TYPE_F32, 1, n_used, n, n * n_used * sizeof(float)); // the shape build_moe_ffn multiplies with
+                routes.push_back(std::move(r));
+            }
         }
     }
 
@@ -1476,7 +1554,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             free_mem/1048576.0, ram_avail < 0 ? -1.0 : ram_avail/1048576.0, ram_cap < 0 ? -1.0 : ram_cap/1048576.0,
             layer_streamed(n_layer - 1) ? "streamed" : "not streamed");
 
-    if (b1_env_int("LLAMA_B1_CHECK_COPY", 0)) {
+    if (b1_env_int("LLAMA_B1_CHECK_COPY", 0) && !sparse) { // a sparse plan learns its bytes from the router
         // The untimed checker must cover the whole plan, not just one positive read.
         for (size_t k = 0; k < steps.size(); ++k) {
             const int il = steps[k].il;
@@ -1747,7 +1825,7 @@ bool llama_b1::tensor_streamed(int il, const exps_tensor & e) const {
 }
 
 void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
-        std::vector<kept_run> * kept) const {
+        std::vector<kept_run> * kept, const uint8_t * need) const {
     const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
     ggml_tensor * bank = nullptr;
     int32_t n_keep = 0;
@@ -1767,11 +1845,15 @@ void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e
             b1_env_int("LLAMA_PP_KEEP_EXPERTS", 0) != 0);
     for (size_t off = 0; off < e.nbytes;) {
         size_t end = e.nbytes;
-        if (slots) {
+        if (slots || need) {
             const int64_t x0 = off / expert_bytes;
-            const int64_t x1 = kept_run_end(slots, n_keep, x0, e.t->ne[2]);
+            const int64_t x1 = kept_run_end(slots, n_keep, x0, e.t->ne[2], need);
             end = x1 * expert_bytes;
-            if (slots[x0] >= 0 && slots[x0] < n_keep) {
+            if (need && !need[x0]) {
+                off = end; // no token of the call reads these experts
+                continue;
+            }
+            if (slots && slots[x0] >= 0 && slots[x0] < n_keep) {
                 kept->push_back({ bank, slots[x0], (int32_t) (x1 - x0), dst, dst_offs + off });
                 off = end;
                 continue;
@@ -1814,7 +1896,8 @@ void llama_b1::coordinator() {
         {
             std::unique_lock<std::mutex> lk(mtx);
             // the slot of step k is free once step k - n_exp_slots() ran (k-2 with two slots, k-1 with one)
-            cv.wait(lk, [&] { return stop || k < n_exp_slots() || n_freed + n_exp_slots() >= k + 1; });
+            // a sparse plan also needs the router result of step k
+            cv.wait(lk, [&] { return stop || ((k < n_exp_slots() || n_freed + n_exp_slots() >= k + 1) && (!sparse || n_need > k)); });
             if (stop) {
                 return;
             }
@@ -1835,7 +1918,7 @@ void llama_b1::coordinator() {
                 continue;
             }
             const placement & p = slot_place[slot*n_roles + e.role];
-            push_tensor_pieces(ps, e, &regions[p.region], p.offs, lent_layer[il] && e.resident, &kept);
+            push_tensor_pieces(ps, e, &regions[p.region], p.offs, lent_layer[il] && e.resident, &kept, sparse ? need.data() : nullptr);
         }
         if (!kept.empty()) {
             // The wait of backend_copy above does not cover this stream: without its own wait, a copy could overwrite
@@ -2041,12 +2124,46 @@ void llama_b1::stop_threads() {
     }
 }
 
+bool llama_b1::route_gather(int il) {
+    GGML_ASSERT(sparse && step_next_begin < steps.size() && steps[step_next_begin].il == il);
+    if (t_first_begin_us == 0) {
+        t_first_begin_us = ggml_time_us();
+    }
+    ggml_backend_synchronize(backend_gpu);
+    std::vector<uint8_t> routed(model.hparams.n_expert, 0);
+    for (const auto & r : routes) {
+        std::vector<int32_t> ids(ggml_nelements(r->ids));
+        ggml_backend_tensor_get(r->ids, ids.data(), 0, ggml_nbytes(r->ids));
+        if (!mark_routed(ids, routed)) {
+            LLAMA_LOG_ERROR("%s: [B1] the router of layer %d selected an expert out of range\n", __func__, il);
+            return false;
+        }
+    }
+    const size_t n_routed = std::count(routed.begin(), routed.end(), 1);
+    st.experts_routed += n_routed;
+    for (int ti : layers[il].tensors) {
+        const auto & e = exps[ti];
+        if (tensor_streamed(il, e)) {
+            st.bytes_skipped += (routed.size() - n_routed) * (e.nbytes / routed.size());
+        }
+    }
+    {
+        // the copy thread is done with the old mask: layer_begin() of the previous step waited for its copies
+        std::lock_guard<std::mutex> lk(mtx);
+        need   = std::move(routed);
+        n_need = step_next_begin + 1;
+    }
+    cv.notify_all();
+    return true;
+}
+
 bool llama_b1::layer_begin(int il) {
     if (step_next_begin >= steps.size() || steps[step_next_begin].il != il) {
         return true; // resident and not lent: nothing to stream
     }
     const size_t k = step_next_begin;
     const int slot = steps[k].slot;
+    GGML_ASSERT(!sparse || n_need > k); // without its router result the copy thread would wait forever
 
     const int64_t t0 = ggml_time_us();
     if (t_first_begin_us == 0) {
@@ -2083,6 +2200,13 @@ bool llama_b1::layer_begin(int il) {
             const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
             for (size_t off = 0; off < e.nbytes;) {
                 const size_t n = std::min({actual.size(), e.nbytes - off, expert_bytes - off % expert_bytes});
+                if (sparse && !need[off / expert_bytes]) {
+                    // not copied: fill with NaN patterns, so a kernel that reads it breaks the output
+                    std::fill(expected.begin(), expected.begin() + n, 0xFF);
+                    ggml_backend_tensor_set(regions[p.region].raw, expected.data(), p.offs + off, n);
+                    off += n;
+                    continue;
+                }
                 if (!b1_read_file(e.src.fd, expected.data(), e.src.offs + off, n, e.src.alignment)) {
                     LLAMA_LOG_ERROR("%s: [B1] copy check cannot read %s at %zu\n", __func__, ggml_get_name(e.t), off);
                     return false;
@@ -2212,11 +2336,13 @@ void llama_b1::end(bool failed) {
 
     st.t_stream_us = t_first_begin_us ? ggml_time_us() - t_first_begin_us : 0;
     const double s = st.t_stream_us/1e6;
+    const std::string sparse_info = sparse && n_need > 0 ? format(", sparse=1 routed %.1f%%, skipped %.2f GiB",
+            100.0 * st.experts_routed / (n_need * model.hparams.n_expert), st.bytes_skipped/1073741824.0) : "";
     LLAMA_LOG_WARN("%s: [B1] %s: %zu groups of %zu ubatches, streamed %.2f GiB (%.1f GB/s over %.2f s), waited %.0f ms for "
-            "copies, lent %.1f MiB, fresh %.1f MiB, carry %.1f MiB, d2d %.2f GiB\n", __func__, failed ? "FAILED" : "done",
+            "copies, lent %.1f MiB, fresh %.1f MiB, carry %.1f MiB, d2d %.2f GiB%s\n", __func__, failed ? "FAILED" : "done",
             grp_first.size(), g_ub, st.bytes_h2d/1073741824.0, s > 0 ? st.bytes_h2d/1e9/s : 0.0, s, st.t_wait_ms,
             st.bytes_lent/1048576.0, st.bytes_fresh/1048576.0, st.bytes_carry/1048576.0,
-            st.bytes_d2d/1073741824.0);
+            st.bytes_d2d/1073741824.0, sparse_info.c_str());
 
     if (st.bytes_carry_host) {
         LLAMA_LOG_WARN("%s: [B1] host carry: %.1f MiB pinned, staged %.2f GiB to VRAM and %.2f GiB back\n", __func__,

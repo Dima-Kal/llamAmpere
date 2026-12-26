@@ -11834,7 +11834,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         // [INKB1] a one-visit graph seals the visit's cache slot (graph positions are not slots in a looped model)
         const int32_t seal_il0 = b1_cur.seal_il >= 0 ? b1_cur.seal_il     : b1_cur.il0;
         const int32_t seal_il1 = b1_cur.seal_il >= 0 ? b1_cur.seal_il + 1 : b1_cur.il1;
-        if (b1_cur.active ? (b1_cur.ffn_phase <= 1 && !b1_seal_sj_kvarn(seal_il0, seal_il1)) : !maintain_sj_kvarn()) {
+        const bool b1_seals = b1_cur.ffn_phase <= 1 || b1_cur.ffn_phase == 6; // the graphs that run the attention
+        if (b1_cur.active ? (b1_seals && !b1_seal_sj_kvarn(seal_il0, seal_il1)) : !maintain_sj_kvarn()) {
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
@@ -19198,6 +19199,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     }
     detach_compute_borrower();
     size_t nano_est_dsa_bytes = 0;
+    bool sparse = nano_b1 && (int64_t) n_tokens_all <= llama_b1::sparse_max_tokens() && b1->sparse_supported() &&
+            // compute scratch in unused KV cells or lent slots is planned for one graph per layer
+            b1_ctx_env("LLAMA_B1_KV_SCRATCH", 0) == 0 && b1_ctx_env("LLAMA_B1_LEND_SCRATCH", 0) == 0;
+    for (int il = 0; sparse && il < (int) model.hparams.n_layer(); ++il) {
+        sparse = !cvec || cvec->tensor_for(il) == nullptr; // a control vector edits the residual after the FFN
+    }
+    b1->set_sparse(sparse);
     if (nano_b1) {
         // Release any dual-prefill staging VRAM before B1 bulk streaming plans its macro-chunks.
         if (moe_dual_pf) {
@@ -19247,7 +19255,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                         break;
                     }
                 }
-                const size_t slot2 = 2 * b1->slot_bytes_total();
+                const size_t slots = (sparse ? 1 : 2) * b1->slot_bytes_total();
                 const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
                 const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
                 // [B1] the group size begin() aims for; a smaller budget splits a long call into several expert streams
@@ -19258,7 +19266,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 const size_t carry_need = n_carry_vram * carry_ub;
                 const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
                 const size_t safety = (size_t) 512 << 20;
-                const size_t total_need = slot2 + carry_need + nano_est_dsa_bytes + keep_free + safety;
+                const size_t total_need = slots + carry_need + nano_est_dsa_bytes + keep_free + safety;
                 const size_t need_from_cache = total_need > free_vram ? (total_need - free_vram) : 0;
                 const size_t cur_sz = moe_cache->size();
                 if (cur_sz > need_from_cache + ((size_t) 1024 << 20)) {
@@ -20248,6 +20256,42 @@ void llama_context::b1_cache_resume() {
     }
 }
 
+bool llama_context::b1_run_routed(llama_memory_context_i * mctx, size_t ub0, size_t ub1, int32_t l0, ggml_status & status) {
+    const auto run = [&](size_t u, int phase) {
+        if (!mctx->b1_seek(u)) {
+            LLAMA_LOG_ERROR("%s: [B1] cannot seek to ubatch %zu\n", __func__, u);
+            status = GGML_STATUS_FAILED;
+            return false;
+        }
+        n_outputs = 0;
+        b1_cur = { true, l0, l0 + 1, b1->carry(u), b1->route(u), phase };
+        const int64_t t_compute0 = ggml_time_us();
+        const auto * res = process_ubatch(mctx->get_ubatch(), ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        const int64_t compute_us = ggml_time_us() - t_compute0;
+        b1_compute_submit_us += compute_us;
+        b1->pass_compute(u, compute_us);
+        b1_cur = {};
+        return res != nullptr;
+    };
+    for (size_t u = ub0; u < ub1; ++u) {
+        if (!run(u, 5)) {
+            return false;
+        }
+    }
+    if (!b1->route_gather(l0)) {
+        status = GGML_STATUS_FAILED;
+        return false;
+    }
+    for (size_t u = ub0; u < ub1; ++u) {
+        if (!run(u, 6)) {
+            return false;
+        }
+        // now, not after the experts: the attention of the next ubatch overwrites the recurrent state
+        capture_ubatch(mctx->get_ubatch(), l0, l0 + 1);
+    }
+    return true;
+}
+
 bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status) {
     const int32_t l_final = b1->final_l0();
     const size_t  ub1     = b1->group_end(ub0);
@@ -20270,6 +20314,10 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         const bool pp_usage = pp_layers && getrusage(RUSAGE_SELF, &pp_before) == 0;
 #endif
         const int32_t l1 = b1->range_end(l0);
+        const bool sparse = b1->sparse_on() && b1->layer_streamed(l0);
+        if (sparse && !b1_run_routed(mctx, ub0, ub1, l0, status)) {
+            return false;
+        }
         if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {
             return false;
         }
@@ -20280,7 +20328,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                 return false;
             }
             n_outputs = 0;
-            b1_cur = { true, l0, l1, b1->carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
+            b1_cur = { true, l0, l1, b1->carry(u), sparse ? b1->route(u) : b1->ffn(u), sparse ? 7 : b1->ffn_enabled() ? 1 : 0 };
             // a short ubatch: the normal path computes the RAM experts of this layer on the CPU, so B1 does too
             // (Nano keeps streamed experts on the GPU slot to match decode MoE cache execution)
             const bool home = model.arch != LLM_ARCH_NEMOCHONK && b1->layer_streamed(l0) &&
@@ -20326,7 +20374,9 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                     }
                 }
             }
-            capture_ubatch(mctx->get_ubatch(), l0, l1);
+            if (!sparse) {
+                capture_ubatch(mctx->get_ubatch(), l0, l1);
+            }
         }
         if (b1->ffn_enabled()) {
             if (!b1->ffn_gather() || !mctx->b1_seek(ub0)) {
