@@ -9897,6 +9897,20 @@ private:
         return on;
     }
 
+    // LLAMA_B1_CKPT_GRID (default ON; =0 or LLAMA_DEFAULTS=legacy disables): text prompts keep in-call checkpoints with
+    // a projector loaded, and any SJ-KVaRN seal-grid spot is captured in-call, also when the call starts off the grid
+    // (a follow-up turn). Needs LLAMA_B1_CKPT_IN_PASS, which makes the decode end a ubatch at each armed spot.
+    static bool ckpt_grid_enabled() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_B1_CKPT_GRID");
+            if (e != nullptr && *e != '\0') {
+                return atoi(e) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
+        return on && ckpt_in_pass_enabled();
+    }
+
     // [#197] prompt-checkpoint boundary at or below n: on the seal grid (n_ubatch) as well as a group boundary, so cold
     // and restored prefills break into the same ubatches (n when SJ-KVaRN is off)
     llama_pos sj_kvarn_ckpt_floor(llama_pos n) const {
@@ -13758,9 +13772,10 @@ private:
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
                     // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
-                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
-                    // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
-                    // together). Scoped to SJ-KVaRN and Nano (plain-KV hybrid without indexer ring) so other hybrids
+                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start or on the
+                    // SJ-KVaRN seal grid (the decode cuts a ubatch there, see ckpt_grid_enabled), and at least min_tail
+                    // tokens before the batch end (the ubatch split keeps that many trailing tokens together).
+                    // Scoped to SJ-KVaRN and Nano (plain-KV hybrid without indexer ring) so other hybrids
                     // keep their existing checkpoint layout. The drafter must not need a checkpoint of its own, nor
                     // keep speculative state in one.
                     int32_t ckpt_min_tail = -1;
@@ -13774,7 +13789,11 @@ private:
                                 (model_tgt != nullptr && llama_model_is_nano(model_tgt) &&
                                  !common_speculative_prompt_skip_enabled(spec.get()) &&
                                  !ggml_defaults_legacy() && nano_win_in_call_env)));
-                    if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
+                    // has_mtmd only says that a projector is loaded; without media chunks positions are token indices.
+                    // While any slot has its drafter muted for media, the drafter cannot catch up to an in-call spot.
+                    const bool ckpt_media = !ckpt_grid_enabled() ? input_tokens.has_mtmd : input_tokens.has_media() ||
+                            std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.spec_media; });
+                    if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !ckpt_media &&
                             alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
                             !wait_shared && ckpt_dft_in_call_ok && mix_prompt_cap < 0) {
                         std::vector<uint8_t> spec_state;
@@ -13836,9 +13855,15 @@ private:
                         return false;
                     };
 
+                    // off-grid starts: only when this call reads the rest of the prompt, otherwise the next call would
+                    // start off the seal grid too
+                    const bool ckpt_grid_call = sj_align && ckpt_grid_enabled() && !slot.task->params.warm &&
+                            n_task <= ckpt_call0 + n_batch;
                     auto ckpt_in_call = [&](int64_t n) {
                         const int64_t n_end = std::min<int64_t>(slot.task->n_tokens(), ckpt_call0 + n_batch);
-                        return ckpt_min_tail >= 0 && (n - ckpt_call0) % n_ubatch == 0 && n_end - n >= ckpt_min_tail;
+                        const bool ends_ubatch = (n - ckpt_call0) % n_ubatch == 0 ||
+                                (ckpt_grid_call && n > ckpt_call0 && sj_kvarn_ckpt_floor((llama_pos) n) == n);
+                        return ckpt_min_tail >= 0 && ends_ubatch && n_end - n >= ckpt_min_tail;
                     };
                     int64_t eval_cache_end = 0;
                     if (eval_cache && eval_cache->writable && slot.task->params.eval_cache_save_at > 0 &&
@@ -14262,6 +14287,27 @@ private:
                         return n_end - pos >= ckpt_min_tail;
                     };
 
+                    // SJ-KVaRN: a forced break less than ckpt_min_tail tokens after a spot makes the trim after the loop drop
+                    // the spot. End the batch at the spot instead, as without LLAMA_B1_CKPT_GRID.
+                    auto ckpt_break_near = [&](int64_t pos) {
+                        if (!ckpt_grid_enabled() || ((pos - ckpt_call0) % n_ubatch == 0 && !input_tokens.has_mtmd)) {
+                            return false;
+                        }
+                        for (int64_t p = pos + 1; p < std::min<int64_t>(n_task, pos + ckpt_min_tail); ++p) {
+                            if (ckpt_msg_has_existing(p)) {
+                                continue;
+                            }
+                            bool s_pin = false, s_br = false, s_ex = false;
+                            if (ckpt_msg) {
+                                ckpt_msg_classify(p, pos, ckpt_msg_last_msg_loop, /*include_near_end=*/ true, s_pin, s_br, s_ex);
+                            }
+                            if (s_ex || sj_exact_spot(p) || p == empty_think_split_pos) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
@@ -14361,7 +14407,7 @@ private:
                             if (spot_reason != nullptr && !ckpt_msg_has_existing(pos)) {
                                 const bool in_call_end_ub = !sj_align && !ckpt_tail_spot(pos) && ckpt_in_call_end_ub(pos);
                                 const bool can_in_call = sj_align
-                                        ? (!spot_force_exact && !sj_exact_spot(pos) && ckpt_in_call(pos))
+                                        ? (!spot_force_exact && !sj_exact_spot(pos) && ckpt_in_call(pos) && !ckpt_break_near(pos))
                                         : (in_call_end_ub || (!ckpt_msg_is_end_spot(pos) && !ckpt_tail_spot(pos) && ckpt_in_call_plain(pos)));
                                 if (can_in_call) {
                                     batch.ckpt_spots.push_back((llama_pos) pos);
@@ -14379,11 +14425,14 @@ private:
                         } else {
                             if (do_checkpoint && sj_align) {
                                 const int64_t pos = slot.prompt.n_tokens();
+                                // spots queued in this batch are not in the checkpoint list yet, but count for the spacing
+                                const bool spaced = sj_periodic_ok(pos) &&
+                                        (!ckpt_grid_enabled() || batch.ckpt_spots.empty() || pos > batch.ckpt_spots.back() + sj_periodic_step());
                                 const bool periodic_unaligned = !sj_cold_skip && (ckpt_call0 % n_ubatch) != 0 &&
                                         pos > 0 && pos < n_task &&
-                                        sj_kvarn_ckpt_floor((llama_pos) pos) == pos && sj_periodic_ok(pos);
+                                        sj_kvarn_ckpt_floor((llama_pos) pos) == pos && spaced;
                                 if (sj_ckpt_target(pos) || periodic_unaligned) {
-                                    if (!ckpt_in_call(pos)) {
+                                    if (!ckpt_in_call(pos) || ckpt_break_near(pos)) {
                                         break;
                                     }
                                     batch.ckpt_spots.push_back((llama_pos) pos);
