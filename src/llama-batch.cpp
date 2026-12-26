@@ -816,6 +816,10 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    if (seq_set_map.size() == 1 && split_pos_grid == 0 && split_pos_spots.empty() && (uint32_t) cur_idx[0] < split_lead_rows) {
+        n_ubatch = std::min(split_lead_ubatch, split_lead_rows - (uint32_t) cur_idx[0]);
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
@@ -1047,6 +1051,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     split_pos_grid   = 0;
+    split_lead_rows  = 0;
     split_pos_spots.clear();
     ragged_rows_max  = 0;
     ragged_total_max = 0;

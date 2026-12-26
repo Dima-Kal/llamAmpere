@@ -1747,6 +1747,15 @@ target_include_directories(test-nano-b1-prefill PRIVATE ${PROJECT_SOURCE_DIR}/sr
 target_compile_features(test-nano-b1-prefill PRIVATE cxx_std_17)
 llama_test(test-nano-b1-prefill LABEL "main;cpu")
 
+# [NANO-MTPWIDE] wide store-only MTP catch-up: sizing, bit-exact against <= 16-row chunks, compute bytes
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-nano-mtp-kvonly test-nano-mtp-kvonly.cpp)
+    target_link_libraries(test-nano-mtp-kvonly PRIVATE llama ggml)
+    target_include_directories(test-nano-mtp-kvonly PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    target_compile_features(test-nano-mtp-kvonly PRIVATE cxx_std_17)
+    llama_test(test-nano-mtp-kvonly LABEL "main;cpu")
+endif()
+
 # Hybrid dual-engine interactive prefill unit & numerical parity tests (VRAM in-place + PCIe ring GPU + CPU tail)
 add_executable(test-nano-dual-prefill test-nano-dual-prefill.cpp)
 target_link_libraries(test-nano-dual-prefill PRIVATE llama ggml)
