@@ -7121,7 +7121,7 @@ struct llama_moe_cache::impl {
         }
         auto heat = [&](int32_t key) { return lru.decayed_crf(lru.key_layer(key), key); };
         ggml_backend_t be  = devices[g.id].backend;
-        const bool     d2d = kvtail_d2d && be != nullptr;
+        const bool     d2d = kvtail_d2d && be != nullptr && !is_suspended;
         std::vector<std::pair<float, int32_t>> hot; // (heat, slot)
         for (int32_t s = n_keep; s < n_live; ++s) {
             if (lru.key_of[s] >= 0) {
@@ -7164,7 +7164,9 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * w    = l.experts[ip];
                 ggml_tensor       * bank = g.banks[ip];
-                if (d2d) {
+                if (is_suspended) {
+                    // no banks: the resume uploads every slot by its key
+                } else if (d2d) {
                     // slot s is still mapped here: the caller retires and unmaps it after this returns
                     ggml_reset(ctx_views.get());
                     ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], 1, bank->nb[1], bank->nb[2], s*bank->nb[2]);
@@ -7188,14 +7190,16 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped
+    // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped. On a suspended cache nothing is
+    // mapped: the slots retire in the bookkeeping, the resume maps and uploads only the live ones, and the bytes are
+    // those it will map less.
     size_t kvtail_drop(size_t bytes, bool * needs_graph_reset = nullptr) {
         if (needs_graph_reset != nullptr) {
             *needs_graph_reset = false;
         }
         prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended && bytes > 0 ? kvtail_device() : nullptr;
-        if (one == nullptr) {
+        if (one == nullptr && !(kvtail.armed() && is_suspended && !is_partial && bytes > 0)) {
             return 0;
         }
         std::vector<int32_t> out;
@@ -7234,6 +7238,12 @@ struct llama_moe_cache::impl {
             if (groups[ig].lru.arc_enabled) {
                 groups[ig].lru.arc_sync_lengths_force();
             }
+        }
+        if (one == nullptr) { // suspended
+            const size_t before = kvtail.mapped();
+            kvtail.set_live(out);
+            kvtail_n_drop++;
+            return before - kvtail.mapped();
         }
         // only unmaps: set_ranges synchronizes the device first, so no kernel or upload in flight touches the pages
         std::vector<size_t> off, len;

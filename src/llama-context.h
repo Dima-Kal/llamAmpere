@@ -1424,6 +1424,8 @@ private:
     bool b1_ctx_moe_resume_pending = false; // retry context MoE cache resume on next eligible boundary if an earlier resume stepped down/failed
     uint32_t b1_ctx_moe_retry_ctr = 0;
     size_t b1_ctx_moe_orig_size = 0; // original context MoE cache size before B1 suspension
+    bool b1_ctx_moe_held = false; // the cache stays suspended after a B1 call: more of the same prompt follows (LLAMA_B1_SKIP_MID_RELOAD)
+    bool b1_ctx_moe_was_held = false; // the KV may have grown into the suspended cache's VRAM: size the cache again before its resume
     void b1_trim_gpu_pools();
     void b1_cache_resume_pending(uint32_t n_tokens_all);
     struct {
@@ -1485,7 +1487,8 @@ private:
     // the last layer's experts ready; false on failure (status set)
     bool b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status);
     // ends the B1 call (b1->end) and gives the MoE expert cache back if the call suspended it
-    void b1_end(bool failed);
+    // more_prompt: the call produced no output, so the prompt goes on: the cache may stay suspended for its next B1 call
+    void b1_end(bool failed, bool more_prompt = false);
     bool b1_cache_graph_reset();
     void b1_cache_resume();
     int64_t b1_final_rows(int64_t n_out, int64_t n_tok) const;

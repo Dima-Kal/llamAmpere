@@ -15809,8 +15809,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     struct b1_cache_guard {
         llama_context & ctx;
-        ~b1_cache_guard() { ctx.b1_cache_resume(); }
+        ~b1_cache_guard() { if (!ctx.b1_ctx_moe_held) { ctx.b1_cache_resume(); } }
     } b1_cache_guard_ { *this };
+    if (b1_ctx_moe_held && (int64_t) n_tokens_all < llama_b1::nano_min_tokens()) {
+        // not another B1 call (the prompt tail, or a new request after a cancelled prompt): the cache serves this one
+        b1_ctx_moe_held = false;
+        b1_cache_resume();
+    }
     if (b1_ctx_moe_resume_pending) {
         b1_cache_resume_pending(n_tokens_all);
     }
@@ -17236,7 +17241,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(b1_i == b1->n_ub());
         if (!b1_kv_scratch_release()) { return b1_fail(GGML_STATUS_FAILED); }
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
-        b1_end(false);
+        b1_end(false, /*more_prompt=*/ n_outputs_all == 0);
         if (model.arch == LLM_ARCH_NEMOCHONK) {
             b1_layer_scratch_active = false;
         }
@@ -18469,6 +18474,7 @@ bool llama_context::b1_reserve_legacy_layers(const std::vector<uint32_t> & sizes
 }
 
 int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_ext & batch_inp, uint32_t n_tokens_all, int64_t n_outputs_all) {
+    b1_ctx_moe_held = false; // from here this call owns the suspended cache again: every way out resumes it or holds it anew
     const bool nano_b1_want = llama_b1::nano_prefill_eligible(model, cparams);
     if (!b1_tried) {
         b1_tried = true;
@@ -18730,7 +18736,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 const size_t slot2 = 2 * b1->slot_bytes_total();
                 const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
                 const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
-                const size_t n_carry_vram = std::clamp<size_t>(sizes.size(), 2u, 4u);
+                // [B1] the group size begin() aims for; a smaller budget splits a long call into several expert streams
+                const bool carry_full = b1_ctx_env("LLAMA_B1_CARRY_FULL", !ggml_defaults_legacy()) != 0;
+                const size_t n_carry_vram = carry_full
+                        ? std::max<size_t>(2u, llama_b1::cap_pass_group(sizes.size(), max_ub_tok, b1->small_card))
+                        : std::clamp<size_t>(sizes.size(), 2u, 4u);
                 const size_t carry_need = n_carry_vram * carry_ub;
                 const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
                 const size_t safety = (size_t) 512 << 20;
@@ -19428,8 +19438,13 @@ int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
     return !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ? n_out : n_tok;
 }
 
-void llama_context::b1_end(bool failed) {
+void llama_context::b1_end(bool failed, bool more_prompt) {
     b1->end(failed);
+    // The next B1 call of this prompt would suspend the cache again, so its reload (about 5.5 GiB) would serve nothing.
+    // The KV keeps growing meanwhile: only hold when the resume can retire tail slots for it, or when the KV is not elastic.
+    b1_ctx_moe_held = !failed && more_prompt && b1_ctx_moe_suspended && !b1_ctx_moe_resume_pending && n_seq_max() == 1 &&
+            moe_cache && moe_cache->suspended() && (moe_cache->kvtail_armed() || (!elastic_kv && !elastic_idx_kv)) &&
+            b1_ctx_env("LLAMA_B1_SKIP_MID_RELOAD", !ggml_defaults_legacy()) != 0;
     b1_cache_resume();
 }
 
@@ -19545,6 +19560,35 @@ void llama_context::b1_cache_resume() {
             compute_peer->b1_trim_gpu_pools();
         }
         b1_trim_gpu_pools();
+        if (b1_ctx_moe_held) {
+            b1_ctx_moe_was_held = true;
+            LLAMA_LOG_INFO("%s: [NANO-B1] context MoE cache stays suspended for the next pass of this prompt\n", __func__);
+            return;
+        }
+        if (b1_ctx_moe_was_held && moe_cache && moe_cache->suspended() && moe_cache->kvtail_armed()) {
+            // retire the tail slots that no longer fit (bookkeeping only, the resume uploads what stays)
+            ggml_backend_dev_t dev = elastic_kv ? elastic_kv->elastic_device() : elastic_idx_kv ? elastic_idx_kv->elastic_idx_device() : nullptr;
+            const size_t fit_keep = cparams.fit_margin_free_mib > 0 ? (((size_t) cparams.fit_margin_free_mib + 128u) << 20) : 0;
+            const size_t keep = std::max(llama_vram_ledger::keep_margin_bytes() + (size_t(64) << 20), fit_keep);
+            const size_t need = moe_cache->size() + keep;
+            size_t free = dev ? llama_vram_ledger::dev_free(dev) + moe_cache->kept_bytes() : need;
+            if (free < need) {
+                if (moe_cache->partial()) {
+                    (void) moe_cache->suspend(); // slots retire only while no bank is mapped; the resume uploads all that stay
+                    free = llama_vram_ledger::dev_free(dev);
+                }
+                const size_t size0 = moe_cache->size();
+                const size_t got = free < need ? moe_cache->kvtail_drop(need - free) : 0;
+                if (got > 0 && kv_moe_lender.active) {
+                    const size_t kv_mapped = (elastic_kv ? elastic_kv->elastic_mapped() : 0) + (elastic_idx_kv ? elastic_idx_kv->elastic_idx_mapped() : 0);
+                    kv_moe_lender.note_reclaim(got, kv_mapped, kv_moe_lender.high_water_tokens);
+                }
+                b1_ctx_moe_orig_size = std::min(b1_ctx_moe_orig_size, moe_cache->size());
+                LLAMA_LOG_INFO("%s: [NANO-B1] MoE cache %.1f -> %.1f MiB before its resume: the KV grew while it was suspended\n",
+                        __func__, size0 / 1048576.0, moe_cache->size() / 1048576.0);
+            }
+        }
+        b1_ctx_moe_was_held = false;
         if (moe_cache) {
             if (b1_ctx_moe_resume_pending && !moe_cache->suspended() &&
                     b1_ctx_moe_orig_size > moe_cache->size()) {
