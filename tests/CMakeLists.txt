@@ -1800,4 +1800,9 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     llama_build_and_test(test-cuda-topk-hist12.cpp LABEL cuda LINK ggml ggml-cuda)
     target_include_directories(test-cuda-topk-hist12 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     set_tests_properties(test-cuda-topk-hist12 PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Exact parity of the packed-record sparse attention prefill (GGML_CUDA_SMQA_PREFILL_FAST), 2,048 picks of up to 491,520 rows
+    llama_build_and_test(test-cuda-smqa-prefill.cpp LABEL cuda LINK ggml ggml-cuda)
+    target_include_directories(test-cuda-smqa-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_tests_properties(test-cuda-smqa-prefill PROPERTIES SKIP_RETURN_CODE 77)
 endif()
