@@ -1532,6 +1532,8 @@ private:
     ggml_tensor * b1_cache_user_node = nullptr;
     std::vector<std::vector<uint64_t>> b1_cache_counts;
     uint64_t b1_cache_readbacks = 0;
+    std::vector<std::vector<uint8_t>> b1_distinct; // LLAMA_B1_LOG_DISTINCT=1: [layer][expert] routed in this B1 call, else empty
+    uint32_t b1_distinct_tokens = 0;
     int64_t b1_compute_submit_us = 0;
     // LLAMA_PP_LAYERS split of the B1 per-graph host time: input fill vs scheduler submit (input copies + launches)
     int64_t b1_pp_inputs_us = 0;
