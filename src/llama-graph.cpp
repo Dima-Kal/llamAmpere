@@ -4259,7 +4259,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * early_weights = moe_early_weights;
     moe_early_weights = nullptr;
     const bool use_early_router = early_weights != nullptr && selected_experts_in != nullptr && !weight_before_ffn &&
-            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
+            moe_weights_override == nullptr && (res->get_b1_ffn_phase() == 0 || res->get_b1_ffn_phase() == 7) && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr;
     if (use_early_router) {
         weights = early_weights;
@@ -4951,7 +4951,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     const auto * b1_ffn = res->get_b1_ffn();
-    if (res->get_b1_ffn_phase() == 1 && b1_ffn && !moe_b1_bypass) {
+    if ((res->get_b1_ffn_phase() == 1 || res->get_b1_ffn_phase() == 5) && b1_ffn && !moe_b1_bypass) {
         GGML_ASSERT(selected_experts->type == GGML_TYPE_I32 && weights->type == GGML_TYPE_F32);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, selected_experts, b1_ffn->ids));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens), b1_ffn->weights));

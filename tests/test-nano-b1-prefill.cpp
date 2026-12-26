@@ -103,6 +103,44 @@ int main() {
         CHECK(ends({-1, 7, 0, 1}, 4) == V({2, 4}), "kept run at the end");
     }
 
+    set_env_var("LLAMA_B1_SPARSE_MAX_TOKENS", nullptr);
+    CHECK(llama_b1::sparse_max_tokens() == 1024, "default sparse_max_tokens should be 1024");
+    set_env_var("LLAMA_B1_SPARSE_MAX_TOKENS", "0");
+    CHECK(llama_b1::sparse_max_tokens() == 0, "LLAMA_B1_SPARSE_MAX_TOKENS=0 must be OFF");
+    set_env_var("LLAMA_B1_SPARSE_MAX_TOKENS", "640");
+    CHECK(llama_b1::sparse_max_tokens() == 640, "sparse_max_tokens should parse override");
+    set_env_var("LLAMA_B1_SPARSE_MAX_TOKENS", nullptr);
+    set_env_var("LLAMA_DEFAULTS", "legacy");
+    CHECK(llama_b1::sparse_max_tokens() == 0, "LLAMA_DEFAULTS=legacy must turn the sparse plan OFF");
+    set_env_var("LLAMA_DEFAULTS", nullptr);
+
+    {
+        // Sparse plan: the routed ids of all ubatches make one mask, and only its experts are copied.
+        std::vector<uint8_t> need(512, 0);
+        CHECK(llama_b1::mark_routed({1, 2, 3, 10}, need) && llama_b1::mark_routed({3, 11, 12, 511}, need), "ids in range");
+        CHECK(!llama_b1::mark_routed({512}, need) && !llama_b1::mark_routed({-1}, need), "ids out of range");
+
+        struct run { char kind; int64_t first, end; bool operator==(const run & o) const { return kind == o.kind && first == o.first && end == o.end; } };
+        const auto runs = [&](const int32_t * slots, int32_t n_keep) {
+            std::vector<run> r;
+            for (int64_t x = 0; x < 512;) {
+                const int64_t end = llama_b1::kept_run_end(slots, n_keep, x, 512, need.data());
+                if (need[x]) { r.push_back({ slots && slots[x] >= 0 && slots[x] < n_keep ? 'd' : 'h', x, end }); }
+                x = end;
+            }
+            return r;
+        };
+        std::vector<int32_t> slots(512, -1);
+        slots[0] = 4; slots[1] = 5; slots[2] = 6; slots[3] = 90; // expert 0 is kept but not routed, slot 90 is lent
+        slots[11] = 0; slots[12] = 2;                            // both kept, not neighbours in the bank
+        using R = std::vector<run>;
+        CHECK(runs(slots.data(), 64) == R({{'d', 1, 3}, {'h', 3, 4}, {'h', 10, 11}, {'d', 11, 12}, {'d', 12, 13}, {'h', 511, 512}}),
+              "routed kept experts are device copies, routed host experts are uploads, the rest is not copied");
+        CHECK(runs(nullptr, 0) == R({{'h', 1, 4}, {'h', 10, 13}, {'h', 511, 512}}), "without kept experts only uploads");
+        need.assign(512, 0);
+        CHECK(runs(slots.data(), 64).empty(), "nothing routed: nothing copied");
+    }
+
     set_env_var("LLAMA_NANO_B1_GROUP", nullptr);
     CHECK(llama_b1::nano_group_tokens() == 0, "default nano_group_tokens should be 0 (auto)");
     set_env_var("LLAMA_NANO_B1_GROUP", "32768");

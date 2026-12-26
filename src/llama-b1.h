@@ -45,6 +45,8 @@ struct llama_b1_stats {
     uint64_t bytes_carry_h2d  = 0; // [PP12] carry bytes staged host -> VRAM
     uint64_t bytes_carry_d2h  = 0; // [PP12] carry bytes staged VRAM -> host
     int64_t  t_stream_us  = 0;   // first layer_begin to end()
+    uint64_t bytes_skipped  = 0; // sparse plan: expert bytes no token of the call was routed to
+    uint64_t experts_routed = 0; // sparse plan: experts copied, summed over the streamed layers
 };
 
 class llama_b1 {
@@ -325,13 +327,42 @@ public:
     using kept_slots_fn = std::function<const int32_t * (const ggml_tensor *, ggml_tensor **, int32_t *)>;
     void set_kept_slots(kept_slots_fn fn) { kept_slots = std::move(fn); }
     bool reads_kept_slots() const { return (bool) kept_slots; }
-    // End of the run that starts at expert x: kept experts in consecutive bank slots, or experts that are not kept.
-    static int64_t kept_run_end(const int32_t * slots, int32_t n_keep, int64_t x, int64_t n_expert) {
-        const auto is_kept = [&](int64_t i) { return slots[i] >= 0 && slots[i] < n_keep; };
-        const bool kept = is_kept(x);
+    // End of the run that starts at expert x: kept experts in consecutive bank slots, or experts that are not kept, or
+    // experts that `need` (null = all needed) leaves out. slots may be null: no expert is kept.
+    static int64_t kept_run_end(const int32_t * slots, int32_t n_keep, int64_t x, int64_t n_expert, const uint8_t * need = nullptr) {
+        enum { UNROUTED, KEPT, UPLOAD };
+        const auto kind = [&](int64_t i) {
+            return need && !need[i] ? UNROUTED : slots && slots[i] >= 0 && slots[i] < n_keep ? KEPT : UPLOAD;
+        };
+        const auto k = kind(x);
         int64_t end = x + 1;
-        while (end < n_expert && is_kept(end) == kept && (!kept || slots[end] == slots[end - 1] + 1)) { ++end; }
+        while (end < n_expert && kind(end) == k && (k != KEPT || slots[end] == slots[end - 1] + 1)) { ++end; }
         return end;
+    }
+    // Sparse layer-major prefill (LLAMA_B1_SPARSE_MAX_TOKENS, 0 = off): a call of at most this many tokens runs the
+    // router of a layer first and copies only the experts it selected. A longer call routes to most experts, so it
+    // keeps two slots and copies whole layers ahead of the compute.
+    static int64_t sparse_max_tokens() {
+        const char * value = std::getenv("LLAMA_B1_SPARSE_MAX_TOKENS");
+        if (value && *value) { return std::max<int64_t>(0, std::atoll(value)); }
+        return ggml_defaults_legacy() ? 0 : 1024;
+    }
+    // the model side of the sparse plan: every expert layer can run its router before its attention
+    bool sparse_supported() const;
+    // ask begin() for a sparse plan (one expert slot, all ubatches in one group); it falls back to the dense plan
+    void set_sparse(bool value) { sparse_requested = value; }
+    bool sparse_on() const { return sparse; }
+    // router outputs of ubatch ub for the current layer: input = latent expert input, ids, weights
+    const llm_b1_ffn * route(size_t ub) const { return routes[ub].get(); }
+    // all router graphs of layer il were submitted: read their ids and let the copy thread fetch those experts
+    bool route_gather(int il);
+    // mark the experts of ids in need; false when an id is out of range
+    static bool mark_routed(const std::vector<int32_t> & ids, std::vector<uint8_t> & need) {
+        for (int32_t id : ids) {
+            if (id < 0 || (size_t) id >= need.size()) { return false; }
+            need[id] = 1;
+        }
+        return true;
     }
     // VRAM the plan must leave free beyond its keep, for scratch measured only after a plan exists (the legacy layer graph)
     void set_extra_keep(size_t bytes) { extra_keep = bytes; }
@@ -528,6 +559,11 @@ private:
     bool one_slot = false;                  // [PP12H] host carry with ONE expert layer slot: a layer's copy waits until
                                             // the previous layer's graphs ran (no copy/compute overlap, half the slot VRAM)
     size_t n_exp_slots() const { return one_slot ? 1 : 2; }
+    bool sparse_requested = false;
+    bool sparse = false;                    // this plan copies only routed experts (one slot, one group)
+    std::vector<std::unique_ptr<llm_b1_ffn>> routes; // sparse plan: router outputs per ubatch
+    std::vector<uint8_t> need;              // [expert] routed in step n_need - 1; one slot, so one mask is enough
+    size_t n_need = 0;                      // steps whose mask was published (guarded by mtx)
     ggml_backend_t backend_carry = nullptr; // [PP12A] the carry copy stream
     ggml_backend_event_t ev_cload[2]  = { nullptr, nullptr }; // slot loaded (carry stream)
     ggml_backend_event_t ev_cdone[2]  = { nullptr, nullptr }; // graph done with slot (compute stream)
@@ -645,7 +681,7 @@ private:
     void stop_threads();
     bool tensor_streamed(int il, const exps_tensor & e) const;
     void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
-            std::vector<kept_run> * kept = nullptr) const;
+            std::vector<kept_run> * kept = nullptr, const uint8_t * need = nullptr) const;
     bool run_pieces(std::vector<piece> && ps);
     void restore_step(int k);
 };

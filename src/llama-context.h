@@ -1486,6 +1486,9 @@ private:
     // runs layers [0, n_layer - 1) of every ubatch of the group that starts at ub0, then seeks back to ub0 with
     // the last layer's experts ready; false on failure (status set)
     bool b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status);
+    // sparse plan, streamed layer l0: runs the router of ubatches [ub0, ub1), starts the copies of the experts they
+    // selected and runs the attention meanwhile; the caller then runs the experts
+    bool b1_run_routed(llama_memory_context_i * mctx, size_t ub0, size_t ub1, int32_t l0, ggml_status & status);
     // ends the B1 call (b1->end) and gives the MoE expert cache back if the call suspended it
     // more_prompt: the call produced no output, so the prompt goes on: the cache may stay suspended for its next B1 call
     void b1_end(bool failed, bool more_prompt = false);

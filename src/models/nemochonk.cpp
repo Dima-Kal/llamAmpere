@@ -709,13 +709,25 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x
         return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
     }
 
+    // [B1] sparse prefill: phase 5 stores the router results and the latent input, phase 7 runs the experts on them
+    const auto * b1_ffn   = res->get_b1_ffn();
+    const int    b1_phase = res->get_b1_ffn_phase();
+
     ggml_tensor * logits = nanopf_logits;
     nanopf_logits = nullptr;
-    if (logits == nullptr) {
-        logits = build_lora_mm(l.ffn_gate_inp, routed);
-        cb(logits, "ffn_moe_logits", il);
+    ggml_tensor * latent       = routed;
+    ggml_tensor * selected_ids = nullptr;
+    if (b1_phase == 7) {
+        moe_early_weights = b1_ffn->weights;
+        selected_ids      = b1_ffn->ids;
+    } else {
+        if (logits == nullptr) {
+            logits = build_lora_mm(l.ffn_gate_inp, routed);
+            cb(logits, "ffn_moe_logits", il);
+        }
+        latent = build_lora_mm(l.ffn_latent_down, routed);
     }
-    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    ggml_tensor * latent_in = latent;
 
     // [B2] hot/cold expert groups of the layer: the hot group is a fixed-stride bucket beside the cold one
     if (l.has_moe_bucket_split()) {
@@ -737,7 +749,14 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits,
+            /*gate_up_exps=*/nullptr, /*up_exps_s=*/nullptr, /*gate_exps_s=*/nullptr, /*down_exps_s=*/nullptr,
+            selected_ids);
+    if (b1_phase == 5) {
+        GGML_ASSERT(latent == nullptr);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, latent_in, b1_ffn->input));
+        return nullptr;
+    }
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
 
     auto * shared = build_ffn(x,
@@ -1283,16 +1302,22 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    auto * inp = build_inp_mem_hybrid();
+    // [B1] sparse prefill: a streamed layer runs as a router graph (5), an attention graph (6) and an expert graph (7).
+    // 5 and 7 do not touch the memory; an input that no node reads would stay unallocated.
+    const int  b1_phase  = params.b1_ffn_phase;
+    const bool b1_no_mem = b1_phase == 5 || b1_phase == 7;
+    GGML_ASSERT(b1_phase == 0 || (!b1_first && !b1_last && b1_l1 == b1_l0 + 1));
+
+    auto * inp = b1_no_mem ? nullptr : build_inp_mem_hybrid();
     auto * ids = b1_last  ? build_inp_out_ids()           : nullptr;
     auto * x   = b1_first ? build_inp_embd(model.tok_embd) : nullptr;
 
     // the indexer cache sits next to the attention cache and shares its cells
-    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-    llm_graph_input_nc_idx * inp_idx = b1_has_dsa ? build_inp_nc_idx(mctx_hyb) : nullptr;
+    const auto * mctx_hyb = inp ? static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx) : nullptr;
+    llm_graph_input_nc_idx * inp_idx = b1_has_dsa && inp ? build_inp_nc_idx(mctx_hyb) : nullptr;
 
     // [GDP-TAPEFOLD] Allocate shared per-step control input for T <= 8 verify/decode batches (0 prefill overhead)
-    const auto * mctx_recr = inp->get_recr() ? inp->get_recr()->mctx : nullptr;
+    const auto * mctx_recr = inp && inp->get_recr() ? inp->get_recr()->mctx : nullptr;
     const bool use_gdp_tf = b1_full && hparams.ssm_gdp_tapefold && mctx_recr != nullptr && mctx_recr->get_gdp_tapefold() &&
             ubatch.equal_seqs() && ubatch.n_seq_tokens >= 1 && ubatch.n_seq_tokens <= (uint32_t) GGML_GDP_TAPE_MAX_TOK &&
             (is_reserve || mctx_recr->is_gdp_tapefold_live());
@@ -1340,6 +1365,20 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
+
+    if (b1_no_mem) {
+        const auto & l = model.layers[b1_l0];
+        nanopf_exact  = {};
+        nanopf_logits = nullptr;
+        if (b1_phase == 5) {
+            build_latent_moe(nullptr, read(l.hc_moe_read, l.ffn_pre_exp_norm, b1_l0), b1_l0);
+            return;
+        }
+        auto * cur = build_latent_moe(read(l.hc_ffn_read, l.ffn_norm, b1_l0), params.b1_ffn->input, b1_l0);
+        write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, streams, b1_carry));
+        return;
+    }
 
     for (int il = b1_l0; il < b1_l1; ++il) {
         const auto & l = model.layers[il];
@@ -1526,7 +1565,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         } else {
             attention();
         }
-        if (l.ffn_norm) {
+        if (l.ffn_norm && b1_phase != 6) {
             if (shortcut) {
                 nanopf_exact  = exact_early;
                 nanopf_logits = logits_early;
