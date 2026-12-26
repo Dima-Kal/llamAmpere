@@ -1,4 +1,5 @@
 #include "topk-hist-direct.cuh"
+#include "topk-block-max.cuh"
 #include "nano-topk-sort.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
@@ -19,6 +20,27 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 bool ggml_cuda_topk_hist_direct_enabled() {
     static const bool enabled = ggml_cuda_topk_hist_direct_flag_enabled(std::getenv("GGML_CUDA_TOPK_HIST_DIRECT"));
     return enabled;
+}
+
+bool ggml_cuda_topk_hist12_fast_enabled() {
+    const char * e = std::getenv("GGML_CUDA_TOPK_HIST12_FAST");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+}
+
+static thread_local const ggml_tensor * t_lid_block_max = nullptr;
+
+void ggml_cuda_lid_block_max_set(const ggml_tensor * lid) {
+    t_lid_block_max = lid;
+}
+
+const ggml_tensor * ggml_cuda_lid_block_max_get() {
+    return t_lid_block_max;
+}
+
+static std::atomic<uint64_t> g_topk_hist12_fast_launches[2]{};
+
+uint64_t ggml_cuda_topk_hist12_fast_launches(const bool from_indexer) {
+    return g_topk_hist12_fast_launches[from_indexer].load(std::memory_order_relaxed);
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -367,6 +389,245 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_extract(
             topk_hist_extract_emit(in, c, in ? __ldg(row + c) : 0.0f,
                                    b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
         }
+    }
+}
+
+// [TOPK_HIST12_FAST] Maximum of each block of 32 scores. NaN counts as lowest, as in topk_hist_ord_key: fmaxf drops it.
+static __global__ void __launch_bounds__(256) k_topk_blk_max(
+        const float * __restrict__ src,
+        float       * __restrict__ bmax,
+        const int                  ncols,
+        const int                  tile_cols) {
+    constexpr int U = 4; // float4 loads in flight per thread
+    const int tid    = threadIdx.x;
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int row_id = blockIdx.y;
+    const int c0     = blockIdx.x * tile_cols;
+    const int c1     = min(ncols, c0 + tile_cols);
+
+    const float4 * row  = (const float4 *) (src + (size_t) row_id * ncols);
+    float        * bm   = bmax + (size_t) row_id * topk_blk_stride(ncols);
+    const float    none = __int_as_float(0x7fc00000);
+
+    for (int c = c0 + warp * 128; c < c1; c += 8 * U * 128) {
+        float4 v[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int cu = c + u * 8 * 128 + lane * 4;
+            v[u] = cu < c1 ? __ldg(row + (cu >> 2)) : make_float4(none, none, none, none);
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            float m = fmaxf(fmaxf(v[u].x, v[u].y), fmaxf(v[u].z, v[u].w));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            }
+            const int cu = c + u * 8 * 128 + (lane >> 3) * TOPK_BLK;
+            if ((lane & 7) == 0 && cu < c1) {
+                bm[cu / TOPK_BLK] = m;
+            }
+        }
+    }
+}
+
+// Descending search in a histogram of 512 * PER bins: the bin that holds the value of rank `rank`, the count above it and in it.
+template <int PER>
+static __device__ __forceinline__ void topk_blk_find_rank(
+        const int32_t * s_hist, int32_t * s_warp, int32_t * s_res, const int rank) {
+    const int hi = 512 * PER - 1 - PER * threadIdx.x;
+    int sum = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        sum += s_hist[hi - j];
+    }
+    int total = 0;
+    int above = topk_hist_scan_excl<512>(sum, s_warp, &total);
+    if (above < rank && above + sum >= rank) {
+        int j = 0;
+        while (above + s_hist[hi - j] < rank) {
+            above += s_hist[hi - j];
+            ++j;
+        }
+        s_res[0] = hi - j;
+        s_res[1] = above;
+        s_res[2] = s_hist[hi - j];
+    }
+    __syncthreads();
+}
+
+// Replaces count, thresh and extract (GGML_CUDA_TOPK_HIST12_FAST). One CTA per row.
+// The k-th largest block maximum is a lower bound of the k-th largest score, since k scores reach it. So only blocks
+// whose maximum reaches the bound can hold a winner: about k of them, or 256 KB per row whatever the row length is.
+// Leaves the same winners above the boundary bin as the stock kernels, and boundary candidates for k_topk_hist12_finalize.
+// The candidate count in g_meta[3] covers scores that reach the bound only. The dropped ones cannot win.
+static __global__ void __launch_bounds__(512) k_topk_blk_select(
+        const float * __restrict__ src,
+        const float * __restrict__ bmax,
+        int32_t     * __restrict__ g_meta,
+        uint16_t    *              g_list,
+        uint32_t    *              g_cand,
+        int         * __restrict__ dst,
+        uint32_t    * __restrict__ eq_key,
+        int32_t     * __restrict__ eq_col,
+        const int                  ncols,
+        const int                  k) {
+    __shared__ __align__(16) int32_t s_hist[TOPK_HIST_BINS];
+    __shared__ int32_t s_warp[16];
+    __shared__ int32_t s_res[4];
+    __shared__ int32_t s_cnt[3]; // live blocks; scores that reach the bound, later winners above the boundary bin; scores in it
+
+    const int tid    = threadIdx.x;
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const uint32_t lt = lane == 0 ? 0u : ((1u << lane) - 1u);
+    const int row_id = blockIdx.x;
+    const int n_blk  = topk_blk_count(ncols);
+
+    const float * row  = src + (size_t) row_id * ncols;
+    const float * bm   = bmax + (size_t) row_id * topk_blk_stride(ncols);
+    uint16_t    * list = g_list + (size_t) row_id * n_blk;
+
+    const auto clear_hist = [&](const int n) {
+        for (int i = tid; i < n / 4; i += 512) {
+            ((int4 *) s_hist)[i] = make_int4(0, 0, 0, 0);
+        }
+    };
+
+    // 1. Lower bound of the k-th largest score: upper 22 bits of the k-th largest block maximum.
+    clear_hist(TOPK_HIST_BINS);
+    __syncthreads();
+    const auto scan_max = [&](const auto & f) {
+        for (int i = 0; i < n_blk; i += 4 * 512) {
+            const int i4 = i + tid * 4;
+            const float4 v4 = i4 < n_blk ? *(const float4 *) (bm + i4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float  v[4] = { v4.x, v4.y, v4.z, v4.w };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                f(i4 + j < n_blk, i4 + j, topk_hist_ord_key(v[j]));
+            }
+        }
+        __syncthreads();
+    };
+    scan_max([&](const bool in, const int, const uint32_t key) {
+        if (in) {
+            atomicAdd(&s_hist[key >> TOPK_HIST_SHIFT], 1);
+        }
+    });
+    topk_blk_find_rank<8>(s_hist, s_warp, s_res, k);
+    const uint32_t b0    = (uint32_t) s_res[0];
+    const int      rank1 = k - s_res[1];
+    __syncthreads();
+    clear_hist(1024);
+    if (tid == 0) {
+        s_cnt[0] = 0;
+        s_cnt[1] = 0;
+    }
+    __syncthreads();
+    scan_max([&](const bool in, const int, const uint32_t key) {
+        if (in && (key >> TOPK_HIST_SHIFT) == b0) {
+            atomicAdd(&s_hist[(key >> 10) & 0x3ffu], 1);
+        }
+    });
+    topk_blk_find_rank<2>(s_hist, s_warp, s_res, rank1);
+    const uint32_t bound = (b0 << TOPK_HIST_SHIFT) | ((uint32_t) s_res[0] << 10);
+
+    // 2. List the blocks that reach the bound.
+    clear_hist(TOPK_HIST_BINS);
+    scan_max([&](const bool in, const int i, const uint32_t key) {
+        const bool     take = in && key >= bound;
+        const uint32_t b    = __ballot_sync(0xffffffffu, take);
+        if (b != 0u) {
+            int base = lane == 0 ? atomicAdd(&s_cnt[0], __popc(b)) : 0;
+            base = __shfl_sync(0xffffffffu, base, 0);
+            if (take) {
+                list[base + __popc(b & lt)] = (uint16_t) i;
+            }
+        }
+    });
+    const int n_live = s_cnt[0];
+
+    // A warp reads 4 blocks at a time, and U such groups before it uses the first.
+    constexpr int U = 4;
+    const auto scan_live = [&](const auto & f) {
+        for (int i0 = warp * 4; i0 < n_live; i0 += U * 64) {
+            float4 v4[U];
+            int    c[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int i = i0 + u * 64 + (lane >> 3);
+                c[u] = i < n_live ? list[i] * TOPK_BLK + (lane & 7) * 4 : ncols;
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                v4[u] = c[u] < ncols ? __ldg((const float4 *) (row + c[u])) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const float v[4] = { v4[u].x, v4[u].y, v4[u].z, v4[u].w };
+                if (c[u] >= ncols || topk_hist_ord_key(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]))) < bound) {
+                    continue; // true for most groups
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t key = topk_hist_ord_key(v[j]);
+                    if (key >= bound) {
+                        f(c[u] + j, key);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    };
+
+    // 3. Histogram and list of the scores that reach the bound, and the bin of the k-th largest score.
+    uint32_t * cand = g_cand + (size_t) row_id * TOPK_BLK_CAND_CAP;
+    scan_live([&](const int c, const uint32_t key) {
+        atomicAdd(&s_hist[key >> TOPK_HIST_SHIFT], 1);
+        const int pos = atomicAdd(&s_cnt[1], 1);
+        if (pos < TOPK_BLK_CAND_CAP) {
+            cand[pos] = (key & ~(uint32_t) (TOPK_BLK_MAX_COLS - 1)) | (uint32_t) c;
+        }
+    });
+    const int n_cand = s_cnt[1];
+    topk_blk_find_rank<8>(s_hist, s_warp, s_res, k);
+    const int  b_thresh = s_res[0];
+    const int  n_gt     = s_res[1];
+    const int  count_eq = s_res[2];
+    const bool eq_fits  = count_eq <= TOPK_HIST_EQ_CAP;
+    if (tid == 0) {
+        s_cnt[1] = 0;
+        s_cnt[2] = 0;
+        int32_t * m = g_meta + (size_t) row_id * TOPK_HIST_META;
+        m[0] = b_thresh;
+        m[1] = n_gt;
+        m[2] = k - n_gt;
+        m[3] = count_eq;
+    }
+    __syncthreads();
+
+    // 4. Write out the winners above that bin and the candidates inside it.
+    int      * dst_row    = dst + (size_t) row_id * k;
+    uint32_t * eq_key_row = eq_key + (size_t) row_id * TOPK_HIST_EQ_CAP;
+    int32_t  * eq_col_row = eq_col + (size_t) row_id * TOPK_HIST_EQ_CAP;
+    const auto emit = [&](const int c, const int bin) {
+        if (bin > b_thresh) {
+            dst_row[atomicAdd(&s_cnt[1], 1)] = c;
+        } else if (bin == b_thresh && eq_fits) {
+            const int pos = atomicAdd(&s_cnt[2], 1);
+            eq_key_row[pos] = topk_hist_ord_key(__ldg(row + c));
+            eq_col_row[pos] = c;
+        }
+    };
+    if (n_cand <= TOPK_BLK_CAND_CAP) {
+        for (int i = tid; i < n_cand; i += 512) {
+            emit((int) (cand[i] & (uint32_t) (TOPK_BLK_MAX_COLS - 1)), (int) (cand[i] >> TOPK_HIST_SHIFT));
+        }
+    } else {
+        scan_live([&](const int c, const uint32_t key) {
+            emit(c, (int) (key >> TOPK_HIST_SHIFT));
+        });
     }
 }
 
@@ -1138,7 +1399,6 @@ bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     ggml_cuda_pool & pool = ctx.pool();
-    ggml_cuda_pool_alloc<int32_t>  g_hist(pool, (size_t) nrows * TOPK_HIST_BINS);
     ggml_cuda_pool_alloc<int32_t>  g_meta(pool, (size_t) nrows * TOPK_HIST_META);
     ggml_cuda_pool_alloc<uint32_t> eq_key(pool, (size_t) nrows * TOPK_HIST_EQ_CAP);
     ggml_cuda_pool_alloc<int32_t>  eq_col(pool, (size_t) nrows * TOPK_HIST_EQ_CAP);
@@ -1149,14 +1409,35 @@ bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_ten
     const size_t    m_nb1  = range_mask ? range_mask->nb[1] : 0;
     const size_t    m_nb3  = range_mask ? range_mask->nb[3] : 0;
 
-    CUDA_CHECK(cudaMemsetAsync(g_hist.get(), 0, (size_t) nrows * TOPK_HIST_BINS * sizeof(int32_t), stream));
-    const dim3 grid_t((unsigned) n_tiles, (unsigned) nrows, 1);
-    k_topk_hist12_count<<<grid_t, 256, 0, stream>>>(
-        src0_d, g_hist.get(), (int) ncols, tile_cols, mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
-    k_topk_hist12_thresh<<<(unsigned) nrows, 512, 0, stream>>>(g_hist.get(), g_meta.get(), (int) k);
-    k_topk_hist12_extract<<<grid_t, 256, 0, stream>>>(
-        src0_d, g_meta.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k, tile_cols,
-        mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
+    // Both arms leave the same winners, so the finalize kernels do not depend on the switch.
+    const bool fast = k <= topk_blk_count((int) std::min<int64_t>(ncols, TOPK_BLK_MAX_COLS)) && ggml_cuda_topk_blk_fits(ncols, nrows) &&
+        ((uintptr_t) src0_d & 15u) == 0u && ggml_cuda_topk_hist12_fast_enabled();
+    if (fast) {
+        const bool from_indexer = ggml_cuda_lid_block_max_get() == src0 && ggml_cuda_lid_has_block_max(src0);
+        ggml_cuda_pool_alloc<uint16_t> g_list(pool, (size_t) nrows * topk_blk_count((int) ncols));
+        ggml_cuda_pool_alloc<uint32_t> g_cand(pool, (size_t) nrows * TOPK_BLK_CAND_CAP);
+        ggml_cuda_pool_alloc<float>    g_max(pool); // last: the pool frees in reverse order
+        const float * block_max = src0_d + ncols * nrows;
+        if (!from_indexer) {
+            block_max = g_max.alloc((size_t) nrows * topk_blk_stride((int) ncols));
+            k_topk_blk_max<<<dim3((unsigned) n_tiles, (unsigned) nrows), 256, 0, stream>>>(src0_d, g_max.get(), (int) ncols, tile_cols);
+        }
+        k_topk_blk_select<<<(unsigned) nrows, 512, 0, stream>>>(
+            src0_d, block_max, g_meta.get(), g_list.get(), g_cand.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k);
+        CUDA_CHECK(cudaGetLastError());
+        g_topk_hist12_fast_launches[from_indexer].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        ggml_cuda_pool_alloc<int32_t> g_hist(pool, (size_t) nrows * TOPK_HIST_BINS);
+        CUDA_CHECK(cudaMemsetAsync(g_hist.get(), 0, (size_t) nrows * TOPK_HIST_BINS * sizeof(int32_t), stream));
+        const dim3 grid_t((unsigned) n_tiles, (unsigned) nrows, 1);
+        k_topk_hist12_count<<<grid_t, 256, 0, stream>>>(
+            src0_d, g_hist.get(), (int) ncols, tile_cols, mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
+        k_topk_hist12_thresh<<<(unsigned) nrows, 512, 0, stream>>>(g_hist.get(), g_meta.get(), (int) k);
+        k_topk_hist12_extract<<<grid_t, 256, 0, stream>>>(
+            src0_d, g_meta.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k, tile_cols,
+            mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (!ggml_cuda_nano_topk_finalize_try(
             ctx, src0_d, g_meta.get(), eq_key.get(), eq_col.get(), dst_d, (int) ncols, (int) k, (int) nrows, stream)) {
         k_topk_hist12_finalize<<<(unsigned) nrows, 512, 0, stream>>>(
