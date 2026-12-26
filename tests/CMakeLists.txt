@@ -1781,4 +1781,9 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     llama_build_and_test(test-cuda-qsa-prefill.cpp LABEL cuda LINK ggml ggml-cuda)
     target_include_directories(test-cuda-qsa-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     set_tests_properties(test-cuda-qsa-prefill PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Exact parity of the block-maximum top-k (GGML_CUDA_TOPK_HIST12_FAST), 32 rows of up to 491,520 scores
+    llama_build_and_test(test-cuda-topk-hist12.cpp LABEL cuda LINK ggml ggml-cuda)
+    target_include_directories(test-cuda-topk-hist12 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_tests_properties(test-cuda-topk-hist12 PROPERTIES SKIP_RETURN_CODE 77)
 endif()

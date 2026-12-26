@@ -8,6 +8,7 @@
 
 #include "qsa-prefill-q8-tc.cuh"
 #include "nano-qsa-imma.cuh"
+#include "topk-block-max.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -795,6 +796,8 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
 //   - the sum over 4 heads scatters the keys over the lanes, so 16 lanes write one 128 byte line
 //     (this needs an even n_kv: pairs of scores are written at once)
 // SMEM is 37 KB: 2 CTAs per SM.
+// With BLOCK_MAX it also writes the maximum of each block of 32 scores, which lets the top-k skip most of them
+// (k_topk_blk_select). NaN scores do not count, and a block of only NaN scores gets NaN.
 constexpr int QSA_FAST_TOKENS = 16;
 constexpr int QSA_FAST_KEYS   = 64;
 constexpr int QSA_FAST_ROW    = 136; // 4 blocks: half scale, 32 key bytes
@@ -824,13 +827,14 @@ static __device__ __noinline__ void qsa_fast_nonfinite_fallback(
         const char * q_base, const size_t nbq1, const size_t nbq2,
         const char * k_base, const char * m_base, const size_t nbm1, const bool mrange,
         char * dst_base, const size_t nb1, const int t_count, const int start_kv, const int n_kv,
-        const float (*s_w)[4], float * s_qtmp) {
+        const float (*s_w)[4], float * s_qtmp, float * bm_base, const int bm_stride) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     for (int lt = 0; lt < t_count; ++lt) {
         ((float4 *) (s_qtmp + warp * 128))[tid & 31] = ((const float4 *) (q_base + lt * nbq2 + warp * nbq1))[tid & 31];
         __syncthreads();
         const int i_kv = start_kv + tid;
+        float block_max = __int_as_float(0x7fc00000);
         if (tid < QSA_FAST_KEYS && i_kv < n_kv) {
             const block_q8_0 * k_blks = (const block_q8_0 *) (k_base + (size_t) i_kv * QSA_FAST_ROW);
             float score = 0.0f;
@@ -844,14 +848,23 @@ static __device__ __noinline__ void qsa_fast_nonfinite_fallback(
                 }
                 score += fmaxf(dot, 0.0f) * s_w[lt][h];
             }
-            ((float *) (dst_base + lt * nb1))[i_kv] =
-                q8tc_add_mask(score, q8tc_mask_val((const half *) (m_base + lt * nbm1), i_kv, mrange));
+            block_max = q8tc_add_mask(score, q8tc_mask_val((const half *) (m_base + lt * nbm1), i_kv, mrange));
+            ((float *) (dst_base + lt * nb1))[i_kv] = block_max;
+        }
+        if (bm_base != nullptr) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                block_max = fmaxf(block_max, __shfl_xor_sync(0xffffffffu, block_max, o));
+            }
+            if (tid < QSA_FAST_KEYS && (tid & 31) == 0 && i_kv < n_kv) {
+                bm_base[lt * bm_stride + i_kv / TOPK_BLK] = block_max;
+            }
         }
         __syncthreads();
     }
 }
 
-template <bool mrange>
+template <bool mrange, bool BLOCK_MAX>
 static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
         const char  * __restrict__ Q,
         const char  * __restrict__ K,
@@ -871,7 +884,8 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
         const size_t               nbw3,
         const size_t               nbm1,
         const size_t               nbm3,
-        const int64_t              nem3) {
+        const int64_t              nem3,
+        float       * __restrict__ block_max) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -898,6 +912,10 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
     const char * w_base   = W + stream * nbw3 + batch0 * nbw1;
     const char * m_base   = M + (stream % nem3) * nbm3 + batch0 * nbm1;
     char *       dst_base = dst + stream * nb3 + batch0 * nb1;
+
+    static_assert(TOPK_BLK == 32, "a warp scores 32 keys");
+    const int bm_stride = topk_blk_stride(n_kv);
+    float *   bm_base   = BLOCK_MAX ? block_max + ((int64_t) stream * n_batch + batch0) * bm_stride : nullptr;
 
     if (tid < QSA_FAST_TOKENS * 4) {
         const int  lt    = tid >> 2;
@@ -934,6 +952,12 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
                 if (kv + j < n_kv) {
                     d[kv + j] = -INFINITY;
                 }
+            }
+        }
+        if constexpr (BLOCK_MAX) {
+            const int block = tile * 2 + (tid & 1);
+            if (tid < t_count * 2 && block * TOPK_BLK < n_kv) {
+                bm_base[(tid >> 1) * bm_stride + block] = -INFINITY;
             }
         }
     }
@@ -1040,7 +1064,7 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
         }
         if (__syncthreads_or(any_q_nonfinite || k_nonfinite)) {
             qsa_fast_nonfinite_fallback(q_base, nbq1, nbq2, k_base, m_base, nbm1, mrange, dst_base, nb1,
-                t_count, start_kv, n_kv, s_w, (float *) sk);
+                t_count, start_kv, n_kv, s_w, (float *) sk, bm_base, bm_stride);
             continue;
         }
 
@@ -1090,6 +1114,7 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
             }
         }
 
+        float bmax[4]; // [token], over this lane's two keys
         // ReLU, weight and sum over the 4 heads. Each step sends half of the keys to the partner lane.
 #pragma unroll
         for (int m = 0; m < 2; ++m) {
@@ -1119,11 +1144,26 @@ static __global__ void __launch_bounds__(128) qsa_prefill_q8_fast_kernel(
                 if (lt < t_count && key < n_kv) {
                     *(float2 *) ((float *) (dst_base + lt * nb1) + key) = make_float2(s[0], s[1]);
                 }
+                bmax[2 * m + h] = key < n_kv ? fmaxf(s[0], s[1]) : __int_as_float(0x7fc00000);
+            }
+        }
+        if constexpr (BLOCK_MAX) {
+            // The 16 lanes of a token tile hold 32 keys of 4 tokens. After two steps a lane is left with one token.
+            const int  p0 = (lane & 1) * 2;
+            const float u0 = fmaxf(bmax[p0    ], __shfl_xor_sync(0xffffffffu, bmax[2 - p0], 1));
+            const float u1 = fmaxf(bmax[p0 + 1], __shfl_xor_sync(0xffffffffu, bmax[3 - p0], 1));
+            const int  p1 = (lane >> 1) & 1;
+            float v = fmaxf(p1 ? u1 : u0, __shfl_xor_sync(0xffffffffu, p1 ? u0 : u1, 2));
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+            const int row = m0 * 16 + (p0 + p1) * 8 + g; // 8 query rows per (m, h)
+            if ((lane & 12) == 0 && (row >> 2) < t_count && start_kv + wk < n_kv) {
+                bm_base[(row >> 2) * bm_stride + (start_kv + wk) / TOPK_BLK] = v;
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, W, M, dst, n_batch, n_kv, kp, nb1, nb3, nbq1, nbq2, nbq3, nbk3, nbw1, nbw3, nbm1, nbm3, nem3);
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_batch, n_kv, kp, nb1, nb3, nbq1, nbq2, nbq3, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, block_max);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1541,18 +1581,29 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
         const int64_t kp      = std::clamp<int64_t>(n_tiles * n_batch_tiles * n_stream / 128, 2, 32);
         const dim3 grid_fast((unsigned) ((n_tiles + kp - 1) / kp), (unsigned) n_batch_tiles, (unsigned) n_stream);
         g_qsa_prefill_fast_launches.fetch_add(1, std::memory_order_relaxed);
-        const auto launch = [&](auto mrange_tag) {
-            qsa_prefill_q8_fast_kernel<decltype(mrange_tag)::value><<<grid_fast, 128, 0, ctx.stream()>>>(
+        // The switch turns both sides off, so the off arm runs the same indexer as before.
+        float * block_max = ggml_cuda_lid_has_block_max(dst) && ggml_cuda_topk_hist12_fast_enabled() ?
+            (float *) ((char *) dst->data + ggml_nbytes(dst)) : nullptr;
+        const auto launch = [&](auto mrange_tag, auto block_max_tag) {
+            qsa_prefill_q8_fast_kernel<decltype(mrange_tag)::value, decltype(block_max_tag)::value><<<grid_fast, 128, 0, ctx.stream()>>>(
                 (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data,
                 (char *) dst->data, (int) n_batch, (int) n_kv, (int) kp, dst->nb[1], dst->nb[3],
-                q->nb[1], q->nb[2], q->nb[3], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3]);
+                q->nb[1], q->nb[2], q->nb[3], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], block_max);
         };
-        if (mrange) {
-            launch(std::true_type{});
+        const auto launch_mask = [&](auto block_max_tag) {
+            if (mrange) {
+                launch(std::true_type{}, block_max_tag);
+            } else {
+                launch(std::false_type{}, block_max_tag);
+            }
+        };
+        if (block_max != nullptr) {
+            launch_mask(std::true_type{});
         } else {
-            launch(std::false_type{});
+            launch_mask(std::false_type{});
         }
         CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_lid_block_max_set(block_max != nullptr ? dst : nullptr);
         return true;
     }
 
