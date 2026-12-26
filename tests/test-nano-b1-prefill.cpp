@@ -77,11 +77,31 @@ int main() {
 
     set_env_var("LLAMA_NANO_B1_MIN_TOKENS", nullptr);
     CHECK(llama_b1::nano_min_tokens() == 512, "default nano_min_tokens should be 512");
-    set_env_var("LLAMA_NANO_B1_MIN_TOKENS", "64");
-    CHECK(llama_b1::nano_min_tokens() == 256, "nano_min_tokens should clamp at 256");
+    set_env_var("LLAMA_NANO_B1_MIN_TOKENS", "32");
+    CHECK(llama_b1::nano_min_tokens() == 64, "nano_min_tokens should clamp at 64");
+    set_env_var("LLAMA_NANO_B1_MIN_TOKENS", "160");
+    CHECK(llama_b1::nano_min_tokens() == 160, "nano_min_tokens should accept 160");
     set_env_var("LLAMA_NANO_B1_MIN_TOKENS", "8192");
     CHECK(llama_b1::nano_min_tokens() == 8192, "nano_min_tokens should parse override");
     set_env_var("LLAMA_NANO_B1_MIN_TOKENS", nullptr);
+
+    {
+        // Runs of experts that B1 copies inside the card (kept bank slots 0..n_keep-1) or uploads.
+        const auto ends = [](const std::vector<int32_t> & slots, int32_t n_keep) {
+            std::vector<int64_t> r;
+            for (int64_t x = 0; x < (int64_t) slots.size();) {
+                x = llama_b1::kept_run_end(slots.data(), n_keep, x, (int64_t) slots.size());
+                r.push_back(x);
+            }
+            return r;
+        };
+        using V = std::vector<int64_t>;
+        CHECK(ends({9, 9, 9, 9}, 4) == V({4}), "no kept expert: one upload run");
+        CHECK(ends({0, 1, 2, 3}, 4) == V({4}), "consecutive kept slots: one device copy");
+        CHECK(ends({2, 0, 1, 3}, 4) == V({1, 3, 4}), "a jump between bank slots splits the device copy");
+        CHECK(ends({2, 3, 4, 5}, 4) == V({2, 4}), "slots from n_keep on are lent: upload");
+        CHECK(ends({-1, 7, 0, 1}, 4) == V({2, 4}), "kept run at the end");
+    }
 
     set_env_var("LLAMA_NANO_B1_GROUP", nullptr);
     CHECK(llama_b1::nano_group_tokens() == 0, "default nano_group_tokens should be 0 (auto)");
