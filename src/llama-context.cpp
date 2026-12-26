@@ -12123,7 +12123,7 @@ build_graph:
         pp_mark(1);
         ggml_backend_sched_reset(sched.get());
         pp_mark(2);
-        const bool cache_eval = b1_cache_collect || (cparams.moe_prefetch != 0 && !llama_moe_prefetch_async_enabled());
+        const bool cache_eval = b1_cache_collect || !b1_distinct.empty() || (cparams.moe_prefetch != 0 && !llama_moe_prefetch_async_enabled());
         const bool og_cb = !cache_eval && cparams.cb_eval && moe_cache && moe_cache->og_enabled();
         ggml_backend_sched_set_eval_callback(sched.get(), cache_eval ? b1_cache_eval : og_cb ? llama_context::og_checked_eval : cparams.cb_eval,
                                              (cache_eval || og_cb) ? (void *) this : cparams.cb_eval_user_data);
@@ -19450,6 +19450,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             sched_need_reserve = false;
         }
         pp_clock.mark("legacy_reserve");
+        // Copy the experts that a partial suspend kept on the card from their banks. Set here and not after
+        // suspend_keep(): the plan above may still have lent the whole cache.
+        if (moe_cache && moe_cache->partial() && b1_ctx_env("LLAMA_B1_KEPT_D2D", !ggml_defaults_legacy()) != 0) {
+            b1->set_kept_slots([this](const ggml_tensor * w, ggml_tensor ** bank, int32_t * n_keep) {
+                return moe_cache->kept_slots(w, bank, n_keep);
+            });
+        }
         b1->start_streaming();
         pp_clock.mark("start_streaming");
     }
@@ -19502,6 +19509,12 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     b1_compute_submit_us = 0;
     b1_cache_begin();
     b1_cache_collect = b1_cache_warm_enabled && b1_cache_collect_wanted();
+    // LLAMA_B1_LOG_DISTINCT=1: log how many experts per layer this call routes to. Every layer graph is then cut at its
+    // expert selection for a read-back, so timings of such a run are not valid and rounding can differ.
+    if (b1_ctx_env("LLAMA_B1_LOG_DISTINCT", 0) != 0) {
+        b1_distinct.assign(model.hparams.n_layer(), std::vector<uint8_t>(model.hparams.n_expert, 0));
+        b1_distinct_tokens = n_tokens_all;
+    }
     pp_clock.mark("cache_begin");
 
     LLAMA_LOG_WARN("%s: [B1] layer-major prefill of %u tokens: %zu ubatches, %zu groups of %zu, %s\n", __func__,
@@ -19587,7 +19600,7 @@ bool llama_context::b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_da
         if (user_need) {
             ctx.b1_cache_user_node = tensor;
         }
-        return (routed && (ctx.b1_cache_collect || (host_prefetch && tensor->ne[1] <= 8))) || predicted || entry || user_need;
+        return (routed && (ctx.b1_cache_collect || !ctx.b1_distinct.empty() || (host_prefetch && tensor->ne[1] <= 8))) || predicted || entry || user_need;
     }
     if (host_prefetch) {
         const auto api = ggml_moe_cache_active();
@@ -19614,6 +19627,18 @@ bool llama_context::b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_da
                 api.prefetch(nullptr, descs, count, ids, (int) tensor->ne[0], source_layer, target_layer, ctx.cparams.moe_prefetch < 0);
             } else if (routed && api.prefetch_observe) {
                 api.prefetch_observe(nullptr, layer, ids, (int) (tensor->ne[0] * tensor->ne[1]));
+            }
+        }
+    }
+    if (routed && (size_t) layer < ctx.b1_distinct.size()) {
+        // a top-k view of the full sort: read the selected ids, not the gap up to the next token
+        const size_t row_bytes = (size_t) tensor->ne[0] * sizeof(int32_t);
+        std::vector<int32_t> ids((size_t) tensor->ne[0] * (size_t) tensor->ne[1]);
+        ggml_backend_tensor_get_2d(tensor, ids.data(), 0, row_bytes, tensor->ne[1], tensor->nb[1], row_bytes);
+        auto & seen = ctx.b1_distinct[layer];
+        for (const int32_t id : ids) {
+            if (id >= 0 && (size_t) id < seen.size()) {
+                seen[id] = 1;
             }
         }
     }
@@ -19927,6 +19952,27 @@ int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
 
 void llama_context::b1_end(bool failed, bool more_prompt) {
     b1->end(failed);
+    if (!b1_distinct.empty()) {
+        size_t n_layers = 0, sum = 0, lo = SIZE_MAX, hi = 0;
+        std::string per_layer;
+        for (size_t il = 0; il < b1_distinct.size(); ++il) {
+            const size_t n = std::count(b1_distinct[il].begin(), b1_distinct[il].end(), 1);
+            if (n == 0) {
+                continue; // no expert layer
+            }
+            ++n_layers;
+            sum += n;
+            lo = std::min(lo, n);
+            hi = std::max(hi, n);
+            per_layer += " " + std::to_string(il) + ":" + std::to_string(n);
+        }
+        if (!failed && n_layers > 0) {
+            const double pct = 100.0 / model.hparams.n_expert, mean = (double) sum / n_layers;
+            LLAMA_LOG_WARN("%s: [B1] distinct experts: T=%u, %zu MoE layers, mean %.1f min %zu max %zu of %u (%.1f%% / %.1f%% / %.1f%%), per layer%s\n",
+                    __func__, b1_distinct_tokens, n_layers, mean, lo, hi, model.hparams.n_expert, mean * pct, lo * pct, hi * pct, per_layer.c_str());
+        }
+        b1_distinct.clear();
+    }
     // The next B1 call of this prompt would suspend the cache again, so its reload (about 5.5 GiB) would serve nothing.
     // The KV keeps growing meanwhile: only hold when the resume can retire tail slots for it, or when the KV is not elastic.
     b1_ctx_moe_held = !failed && more_prompt && b1_ctx_moe_suspended && !b1_ctx_moe_resume_pending && n_seq_max() == 1 &&

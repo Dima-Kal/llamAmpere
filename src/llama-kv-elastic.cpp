@@ -1121,6 +1121,7 @@ void llama_kv_cache::elastic_require(uint32_t n_cells) {
 // ---- context side ----------------------------------------------------------------------------------------------------
 
 #include "llama-context.h"
+#include "llama-b1.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 
@@ -1320,10 +1321,11 @@ void llama_context::vram_ledger_init() {
         }
         auto zero = []() -> size_t { return 0; };
         for (ggml_backend_dev_t moe_dev : moe_devs) {
+            // not while the B1 streamer reads the kept banks
             vram_ledger->add_entry({ "ploan", moe_dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_PLOAN,
-                [this, moe_dev]() -> size_t { return moe_cache && moe_cache->partial() ? moe_dev_share(moe_cache.get(), moe_dev, moe_cache->kept_bytes()) : 0; }, zero,
+                [this, moe_dev]() -> size_t { return moe_cache && moe_cache->partial() && !(b1 && b1->reads_kept_slots()) ? moe_dev_share(moe_cache.get(), moe_dev, moe_cache->kept_bytes()) : 0; }, zero,
                 [this](size_t) -> size_t {
-                    if (!moe_cache || !moe_cache->partial()) { return 0; }
+                    if (!moe_cache || !moe_cache->partial() || (b1 && b1->reads_kept_slots())) { return 0; }
                     const size_t kept = moe_cache->kept_bytes();
                     ink_ploan_give_back("KV records need them");
                     return kept;

@@ -398,6 +398,9 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
 
 llama_b1::~llama_b1() {
     stop_threads();
+    if (backend_kept) {
+        ggml_backend_synchronize(backend_kept);
+    }
     if (backend_copy) {
         ggml_backend_synchronize(backend_copy);
     }
@@ -427,6 +430,10 @@ llama_b1::~llama_b1() {
         if (ev_free[i]) {
             ggml_backend_event_free(ev_free[i]);
         }
+    }
+    if (backend_kept) {
+        ggml_backend_event_free(ev_kept);
+        ggml_backend_free(backend_kept);
     }
     if (backend_copy) {
         ggml_backend_free(backend_copy);
@@ -1496,6 +1503,20 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
 void llama_b1::start_streaming() {
     GGML_ASSERT(reserve_layer < 0 && cur_step < 0 && workers.empty() && !coord.joinable());
     GGML_ASSERT(!steps.empty());
+    if (kept_slots && !backend_kept) {
+        backend_kept = ggml_backend_dev_init(dev, nullptr);
+        ev_kept      = ggml_backend_event_new(dev);
+        if (backend_kept && ev_kept) {
+            ggml_backend_synchronize(backend_kept); // create the stream on this thread
+        } else {
+            LLAMA_LOG_WARN("%s: [B1] no stream for the kept experts: they are uploaded from RAM\n", __func__);
+            ggml_backend_event_free(ev_kept);
+            ggml_backend_free(backend_kept);
+            ev_kept      = nullptr;
+            backend_kept = nullptr;
+            kept_slots   = nullptr;
+        }
+    }
     stop = false;
     io_error = false;
     for (int w = 0; w < n_workers; ++w) {
@@ -1725,8 +1746,17 @@ bool llama_b1::tensor_streamed(int il, const exps_tensor & e) const {
     return !e.resident || lent_layer[il];
 }
 
-void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file) const {
+void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
+        std::vector<kept_run> * kept) const {
     const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+    ggml_tensor * bank = nullptr;
+    int32_t n_keep = 0;
+    const int32_t * slots = kept && !from_file && kept_slots ? kept_slots(e.t, &bank, &n_keep) : nullptr;
+    // Bank and slot both hold compact experts, so a strided home layout does not matter here.
+    if (slots && (!bank || !bank->buffer || !bank->data || bank->type != e.t->type || bank->nb[1] != e.t->nb[1] ||
+                bank->nb[2] != expert_bytes || e.nbytes != expert_bytes * e.t->ne[2])) {
+        slots = nullptr;
+    }
     size_t n_holes = 0;
     (void) ggml_moe_bank_holes(&n_holes);
     // Bulk hole uploads already split cold spans from zero-filled bank bytes in resident_copy.
@@ -1736,6 +1766,17 @@ void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e
     const bool permanent = !from_file && (ggml_moe_cache_has_residents() || (n_holes > 0 && !bulk_holes) ||
             b1_env_int("LLAMA_PP_KEEP_EXPERTS", 0) != 0);
     for (size_t off = 0; off < e.nbytes;) {
+        size_t end = e.nbytes;
+        if (slots) {
+            const int64_t x0 = off / expert_bytes;
+            const int64_t x1 = kept_run_end(slots, n_keep, x0, e.t->ne[2]);
+            end = x1 * expert_bytes;
+            if (slots[x0] >= 0 && slots[x0] < n_keep) {
+                kept->push_back({ bank, slots[x0], (int32_t) (x1 - x0), dst, dst_offs + off });
+                off = end;
+                continue;
+            }
+        }
         piece p;
         const bool strided = !from_file && e.home_nb2 != expert_bytes;
         // per-expert pieces: a resident or dropped bank expert is then one whole piece for the device-side copy
@@ -1747,7 +1788,7 @@ void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e
         p.src_offs = e.src.offs + off;
         p.dst      = dst;
         p.dst_offs = dst_offs + off;
-        p.len      = std::min(direct && !from_file && !bulk_holes ? direct_piece : piece_bytes, e.nbytes - off);
+        p.len      = std::min(direct && !from_file && !bulk_holes ? direct_piece : piece_bytes, end - off);
         if (strided || permanent) { p.len = std::min(p.len, expert_bytes - off % expert_bytes); }
         ps.push_back(p);
         off += p.len;
@@ -1787,13 +1828,37 @@ void llama_b1::coordinator() {
         }
 
         std::vector<piece> ps;
+        std::vector<kept_run> kept;
         for (int ti : layers[il].tensors) {
             const auto & e = exps[ti];
             if (!tensor_streamed(il, e)) {
                 continue;
             }
             const placement & p = slot_place[slot*n_roles + e.role];
-            push_tensor_pieces(ps, e, &regions[p.region], p.offs, lent_layer[il] && e.resident);
+            push_tensor_pieces(ps, e, &regions[p.region], p.offs, lent_layer[il] && e.resident, &kept);
+        }
+        if (!kept.empty()) {
+            // The wait of backend_copy above does not cover this stream: without its own wait, a copy could overwrite
+            // experts that the GPU still reads for the layer that used this slot before.
+            if (k >= n_exp_slots()) {
+                ggml_backend_event_wait(backend_kept, ev_free[slot]);
+            }
+            size_t bytes = 0;
+            for (const auto & r : kept) {
+                ggml_tensor src = *r.bank;
+                src.view_src = nullptr;
+                src.ne[2]    = r.n;
+                src.nb[3]    = r.n * src.nb[2];
+                src.data     = (char *) r.bank->data + r.slot * src.nb[2];
+                ggml_tensor dst = src;
+                dst.buffer = r.dst->buf;
+                dst.data   = r.dst->base + r.dst_offs;
+                ggml_backend_tensor_copy_async(backend_kept, backend_kept, &src, &dst);
+                bytes += src.nb[3];
+            }
+            ggml_backend_event_record(ev_kept, backend_kept);
+            std::lock_guard<std::mutex> lk(mtx);
+            st.bytes_d2d += bytes;
         }
         const size_t pass = k / (steps.size() / grp_first.size());
         for (const auto & piece : ps) {
@@ -1820,6 +1885,9 @@ void llama_b1::coordinator() {
                 // the row padding past the data must read as zeros (see init_tensor of the CUDA buffer)
                 const placement & p = slot_place[slot*n_roles + e.role];
                 ggml_backend_tensor_set_async(backend_copy, regions[p.region].raw, zero_data, p.offs + e.nbytes, e.alloc - e.nbytes);
+            }
+            if (!kept.empty()) {
+                ggml_backend_event_wait(backend_copy, ev_kept); // ready = uploads and device copies
             }
             ggml_backend_event_record(ev_ready[slot], backend_copy);
         }
@@ -2135,15 +2203,20 @@ void llama_b1::end(bool failed) {
         cur_step = -1;
     }
     stop_threads();
+    if (backend_kept) {
+        ggml_backend_synchronize(backend_kept); // the caller may change the banks after this call
+    }
+    kept_slots = nullptr;
     ggml_backend_synchronize(backend_copy);
     ggml_backend_synchronize(backend_gpu);
 
     st.t_stream_us = t_first_begin_us ? ggml_time_us() - t_first_begin_us : 0;
     const double s = st.t_stream_us/1e6;
     LLAMA_LOG_WARN("%s: [B1] %s: %zu groups of %zu ubatches, streamed %.2f GiB (%.1f GB/s over %.2f s), waited %.0f ms for "
-            "copies, lent %.1f MiB, fresh %.1f MiB, carry %.1f MiB\n", __func__, failed ? "FAILED" : "done",
+            "copies, lent %.1f MiB, fresh %.1f MiB, carry %.1f MiB, d2d %.2f GiB\n", __func__, failed ? "FAILED" : "done",
             grp_first.size(), g_ub, st.bytes_h2d/1073741824.0, s > 0 ? st.bytes_h2d/1e9/s : 0.0, s, st.t_wait_ms,
-            st.bytes_lent/1048576.0, st.bytes_fresh/1048576.0, st.bytes_carry/1048576.0);
+            st.bytes_lent/1048576.0, st.bytes_fresh/1048576.0, st.bytes_carry/1048576.0,
+            st.bytes_d2d/1073741824.0);
 
     if (st.bytes_carry_host) {
         LLAMA_LOG_WARN("%s: [B1] host carry: %.1f MiB pinned, staged %.2f GiB to VRAM and %.2f GiB back\n", __func__,
