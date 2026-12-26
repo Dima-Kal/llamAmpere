@@ -5,6 +5,10 @@
 // and computes QK^T and PV using Ampere mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 with online softmax.
 //
 // Toggle: GGML_CUDA_SMQA_PREFILL_TC (default ON on sm_80+; =0 reverts to scalar sparse-mqa.cu).
+//
+// The sealed records store one token's V codes over 2 KB and its channel scales over 1.5 KB, so scattered picks are limited by
+// memory bandwidth. Large single-stream batches first repack the sealed records into scratch, 256 contiguous bytes per token.
+// The results are bit-identical. Toggle: GGML_CUDA_SMQA_PREFILL_FAST (default ON; =0 reads the records in place).
 
 #include "smqa-prefill-tc.cuh"
 #include "../ggml-sparse-mqa.h"
@@ -15,6 +19,10 @@
 bool ggml_cuda_smqa_prefill_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, dst);
     return false;
+}
+
+uint64_t ggml_cuda_smqa_prefill_fast_launches() {
+    return 0;
 }
 
 #else // NVIDIA CUDA
@@ -63,6 +71,14 @@ static bool smqa_prefill_tc_enabled() {
     }();
     return on;
 }
+
+// read at every dispatch, so a test can compare both paths in one process
+static bool smqa_prefill_fast_enabled() {
+    const char * e = std::getenv("GGML_CUDA_SMQA_PREFILL_FAST");
+    return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+}
+
+static std::atomic<uint64_t> g_smqa_prefill_fast_launches{0};
 
 static __device__ __forceinline__ bool smqa_tc_stream_ok(const smqa_tc_params & prm, const int32_t * dd) {
     const int64_t S = dd[GGML_SJKVARN_DESC_S], cap = dd[GGML_SJKVARN_DESC_CAP],
@@ -292,12 +308,115 @@ static __device__ __forceinline__ bool smqa_tc_load_row(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Packed records (GGML_CUDA_SMQA_PREFILL_FAST), G = 128, D = 256:
+//   128 rows of 32 x { K codes, V codes }, 8 channels per word, lowest nibble first
+//   Kscale[256], Kzero[256], Vch[256] as fp16 in channel order
+//   128 x { Ktok, Vscale, Vzero, unused } as fp16
+// ---------------------------------------------------------------------------------------------------------------------
+static constexpr int SMQA_PK_G     = 128;
+static constexpr int SMQA_PK_META  = SMQA_PK_G * SMQA_TC_D;
+static constexpr int SMQA_PK_TOK   = SMQA_PK_META + 3 * 2 * SMQA_TC_D;
+static constexpr int SMQA_PK_BYTES = SMQA_PK_TOK + 8 * SMQA_PK_G;
+static constexpr int SMQA_PK_MIN_T = 256; // fewer queries do not pay for the repack
+
+// One block per record, 256 threads. The grid covers the whole pool, because a captured graph replays with a longer body.
+static __global__ void __launch_bounds__(256) smqa_tc_pack_kernel(const smqa_tc_params prm, char * __restrict__ pack) {
+    const int32_t * dd = (const int32_t *) prm.desc;
+    const int g = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (g >= (dd[GGML_SJKVARN_DESC_B] - dd[GGML_SJKVARN_DESC_S]) / SMQA_PK_G || !smqa_tc_stream_ok(prm, dd)) {
+        return;
+    }
+    const char * rec = prm.body + (size_t) g * prm.rec_bytes;
+    char *       out = pack + (size_t) g * SMQA_PK_BYTES;
+
+    const int v_payload = SMQA_TC_D / 2 * SMQA_PK_G;
+    const uint16_t * k_scale = (const uint16_t *) (rec + 2 * v_payload);
+    const uint16_t * k_zero  = k_scale + SMQA_TC_D;
+    const uint16_t * k_tok   = k_zero  + SMQA_TC_D;
+    const uint16_t * v_ch    = k_tok   + SMQA_PK_G;
+    const uint16_t * v_scale = v_ch    + SMQA_TC_D;
+    const uint16_t * v_zero  = v_scale + SMQA_PK_G;
+
+    // Codes: a warp writes tokens warp and warp + 8 of each strip, a lane writes channels 8*lane .. 8*lane+7.
+    const int c = lane >> 1, h = lane & 1;
+    for (int strip = 0; strip < SMQA_PK_G / 16; ++strip) {
+        const uint32_t * kw = (const uint32_t *) rec               + (strip * (SMQA_TC_D / 16) + c) * 32 + 4 * warp;
+        const uint32_t * vw = (const uint32_t *) (rec + v_payload) + (strip * (SMQA_TC_D / 16) + c) * 32 + (warp >> 1);
+        uint32_t k0 = 0, k1 = 0, v0 = 0, v1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = kw[j] >> (8 * h);
+            k0 |= (((w >> 0) & 0x0Fu) | ((w >> 12) & 0xF0u)) << (8 * j);
+            k1 |= (((w >> 4) & 0x0Fu) | ((w >> 16) & 0xF0u)) << (8 * j);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = vw[4 * j] >> (4 * (h + 4 * (warp & 1)));
+            v0 |= ((w >> 0) & 15u) << (4 * j);
+            v1 |= ((w >> 8) & 15u) << (4 * j);
+        }
+        *(uint2 *) (out + (size_t) (strip * 16 + warp)     * SMQA_TC_D + 8 * lane) = make_uint2(k0, v0);
+        *(uint2 *) (out + (size_t) (strip * 16 + warp + 8) * SMQA_TC_D + 8 * lane) = make_uint2(k1, v1);
+    }
+
+    // fp16 vectors: one channel per thread, one token per thread
+    {
+        const int d = threadIdx.x, cc = d >> 4, x = d & 15;
+        const int ki = ((x >> 1) & 3) * (SMQA_TC_D / 4) + 4 * cc + 2 * (x >> 3) + (x & 1);
+        uint16_t * meta = (uint16_t *) (out + SMQA_PK_META);
+        meta[d]                 = k_scale[ki];
+        meta[d + SMQA_TC_D]     = k_zero[ki];
+        meta[d + 2 * SMQA_TC_D] = v_ch[(x & 7) * (SMQA_TC_D / 8) + 2 * cc + (x >> 3)];
+        if (d < SMQA_PK_G) {
+            ((ushort4 *) (out + SMQA_PK_TOK))[d] = make_ushort4(k_tok[d], v_scale[d], v_zero[d], 0);
+        }
+    }
+}
+
+struct smqa_pk_row {
+    uint2   code;
+    ushort4 tok;
+    int4    k_scale, k_zero, v_ch;
+};
+
+static __device__ __forceinline__ void smqa_pk_load(const char * rec, const int tk, const int lane, smqa_pk_row & r) {
+    r.code    = *(const uint2 *)   (rec + (size_t) tk * SMQA_TC_D + 8 * lane);
+    r.tok     = *(const ushort4 *) (rec + SMQA_PK_TOK + 8 * tk);
+    r.k_scale = *(const int4 *)    (rec + SMQA_PK_META + 16 * lane);
+    r.k_zero  = *(const int4 *)    (rec + SMQA_PK_META + 2 * SMQA_TC_D + 16 * lane);
+    r.v_ch    = *(const int4 *)    (rec + SMQA_PK_META + 4 * SMQA_TC_D + 16 * lane);
+}
+
+// the arithmetic of smqa_tc_body_row8
+static __device__ __forceinline__ void smqa_pk_decode(const smqa_pk_row & r, half2 (&kh)[4], half2 (&vh)[4]) {
+    const half2 * sc = (const half2 *) &r.k_scale;
+    const half2 * zp = (const half2 *) &r.k_zero;
+    const half2 * ch = (const half2 *) &r.v_ch;
+    const float ktok = __half2float(*(const half *) &r.tok.x);
+    const float vs   = __half2float(*(const half *) &r.tok.y);
+    const float vz   = __half2float(*(const half *) &r.tok.z);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float k0 = (float) ((r.code.x >> (8 * j))     & 15u);
+        const float k1 = (float) ((r.code.x >> (8 * j + 4)) & 15u);
+        kh[j] = __floats2half2_rn((k0 * __low2float(sc[j])  + __low2float(zp[j]))  * ktok,
+                                  (k1 * __high2float(sc[j]) + __high2float(zp[j])) * ktok);
+        const float v0 = (float) ((r.code.y >> (8 * j))     & 15u);
+        const float v1 = (float) ((r.code.y >> (8 * j + 4)) & 15u);
+        vh[j] = __floats2half2_rn((v0 * vs + vz) * __low2float(ch[j]), (v1 * vs + vz) * __high2float(ch[j]));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Kernel 2: Ampere FP16 Tensor-Core Sparse-MQA Prefill (1 CTA per query, 4 warps = 128 threads, BK = 32 keys/iter).
 // Block dim: (32, 4, 1) so threadIdx.x == lane (required by ggml_cuda_mma::load_ldmatrix).
 // Static SMEM: ~43.1 KiB -> 2 CTAs/SM on RTX 3090 (sm_86, 100 KiB SMEM/SM).
 // ---------------------------------------------------------------------------------------------------------------------
+// PACKED: a warp whose 8 picks are distinct sealed rows reads them from the packed records, 4 rows in flight.
+template <bool PACKED>
 static __global__ void __launch_bounds__(SMQA_TC_NW * 32, 2) smqa_tc_prefill_kernel(
-        const smqa_tc_params prm, const int32_t * __restrict__ sorted, const int32_t * __restrict__ counts, const int P) {
+        const smqa_tc_params prm, const int32_t * __restrict__ sorted, const int32_t * __restrict__ counts, const int P,
+        const char * __restrict__ pack) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     using namespace ggml_cuda_mma;
 
@@ -349,8 +468,46 @@ static __global__ void __launch_bounds__(SMQA_TC_NW * 32, 2) smqa_tc_prefill_ker
     for (int c0 = 0; c0 < cnt; c0 += SMQA_TC_BK) {
         // Step A: Decode 32 K & V rows (warp w decodes contiguous sorted slice 8*w .. 8*w+7 for L1 record reuse).
         const int r_base = warp * 8;
+        bool from_pack = false;
+        if constexpr (PACKED) {
+            const int i0 = c0 + r_base;
+            if (i0 + 8 <= cnt) {
+                const int S = dd[GGML_SJKVARN_DESC_S], B = dd[GGML_SJKVARN_DESC_B];
+                int pos[8];
 #pragma unroll
-        for (int it = 0; it < 8; ++it) {
+                for (int it = 0; it < 8; ++it) {
+                    pos[it] = pk[i0 + it];
+                }
+                from_pack = pos[0] >= S && pos[7] < B && (i0 == 0 || pk[i0 - 1] != pos[0]);
+#pragma unroll
+                for (int it = 1; it < 8; ++it) {
+                    from_pack = from_pack && pos[it] != pos[it - 1];
+                }
+                if (from_pack) {
+#pragma unroll
+                    for (int it = 0; it < 8; it += 4) {
+                        smqa_pk_row raw[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int x = pos[it + e] - S;
+                            smqa_pk_load(pack + (size_t) (x / SMQA_PK_G) * SMQA_PK_BYTES, x % SMQA_PK_G, lane, raw[e]);
+                        }
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            half2 kh[4], vh[4];
+                            smqa_pk_decode(raw[e], kh, vh);
+                            *(int4 *) &Ks_h2[r_base + it + e][4 * lane] = *(const int4 *) kh;
+                            *(int4 *) &Vs_h2[r_base + it + e][4 * lane] = *(const int4 *) vh;
+                        }
+                    }
+                    if (lane < 8) {
+                        rv[r_base + lane] = 1;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < 8 && !from_pack; ++it) {
             const int r = r_base + it;
             const int i = c0 + r;
             bool valid = i < cnt && (i == 0 || pk[i] != pk[i - 1]);
@@ -481,12 +638,16 @@ static __global__ void __launch_bounds__(SMQA_TC_NW * 32, 2) smqa_tc_prefill_ker
         *(float2 *) (dst_h1 + (size_t) d_hi * sizeof(float)) = make_float2(O_acc[dt].x[6] * inv1, O_acc[dt].x[7] * inv1);
     }
 #else
-    GGML_UNUSED_VARS(prm, sorted, counts, P);
+    GGML_UNUSED_VARS(prm, sorted, counts, P, pack);
     NO_DEVICE_CODE;
 #endif
 }
 
 } // namespace
+
+uint64_t ggml_cuda_smqa_prefill_fast_launches() {
+    return g_smqa_prefill_fast_launches.load(std::memory_order_relaxed);
+}
 
 bool ggml_cuda_smqa_prefill_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (!smqa_prefill_tc_enabled()) {
@@ -560,9 +721,21 @@ bool ggml_cuda_smqa_prefill_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         CUDA_CHECK(cudaGetLastError());
     }
 
-    smqa_tc_prefill_kernel<<<dim3(T, ns, 1), dim3(32, SMQA_TC_NW, 1), 0, stream>>>(
-            prm, sorted.get(), counts.get(), P);
-    CUDA_CHECK(cudaGetLastError());
+    // Without a page table (one stream, descriptor of the bare fields) group g is record g, so only sealed records are read.
+    // The scratch covers the whole pool (143 MB for 520K positions), because the sealed end is known on the device only.
+    const bool fast = body != nullptr && ns == 1 && T >= SMQA_PK_MIN_T && prm.group == SMQA_PK_G &&
+        desc->ne[0] == GGML_SJKVARN_DESC_N_ENTRIES && smqa_prefill_fast_enabled();
+    const dim3 grid(T, ns, 1), block(32, SMQA_TC_NW, 1);
+    if (fast) {
+        ggml_cuda_pool_alloc<char> pack(ctx.pool(), (size_t) prm.n_rec * SMQA_PK_BYTES);
+        smqa_tc_pack_kernel<<<prm.n_rec, 256, 0, stream>>>(prm, pack.get());
+        smqa_tc_prefill_kernel<true><<<grid, block, 0, stream>>>(prm, sorted.get(), counts.get(), P, pack.get());
+        CUDA_CHECK(cudaGetLastError());
+        g_smqa_prefill_fast_launches.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        smqa_tc_prefill_kernel<false><<<grid, block, 0, stream>>>(prm, sorted.get(), counts.get(), P, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
     return true;
 }
 
