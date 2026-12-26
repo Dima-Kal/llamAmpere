@@ -874,6 +874,9 @@ bool llama_tsplit_half_sync_keep_split(const std::string & tensor_name);
 // Trunk DSA layers alternate across devices (for 2x GPU: GPU0={3,12,22,32}, GPU1={7,17,27,36}); MTP DSA (blk.40) pins
 // to the last device (GPU1). indexer.q_norm.{weight,bias} stays MIRRORED to prevent false double-NONE AllReduce.
 bool llama_nemochonk_alt_attn_enabled();
+
+// true when a NemoChonk MTP ubatch without outputs stores K/V + indexer keys only (LLAMA_NANO_MTP_NARROW)
+bool llama_nemochonk_mtp_narrow_enabled(const llama_cparams & cparams);
 int  llama_nemochonk_alt_attn_owner(const llama_hparams & hparams, uint32_t il, size_t n_devices);
 bool llama_nemochonk_alt_attn_is_owner_tensor(const std::string & tensor_name, uint32_t * il_out = nullptr);
 
