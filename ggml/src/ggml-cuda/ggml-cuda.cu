@@ -272,6 +272,7 @@
 #include "ggml-cuda/topk-hist-direct.cuh"
 #include "ggml-cuda/linattn-inproj-fused.cuh"
 #include "ggml-cuda/shortcut-mixer-overlap.cuh"
+#include "ggml-cuda/topk-block-max.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2629,6 +2630,10 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
         : (tensor->op == GGML_OP_TOP_K_ROWS_PACKED
             ? ggml_cuda_top_k_rows_packed_get_alloc_size(tensor)
             : ggml_nbytes(tensor));
+    // [TOPK_HIST12_FAST] room for the block maxima. It does not depend on the switch.
+    if (ggml_cuda_lid_has_block_max(tensor)) {
+        size += ggml_cuda_lid_block_max_size(tensor);
+    }
     int64_t ne0 = tensor->ne[0];
 
     // [TAG_ALLOC_SIZE_EXPAND]
@@ -26108,6 +26113,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             g_ink_prep_skip.clear(); // [INKGLUE PREP] SET_ROWS a prep launch of this eval wrote
             ggml_cuda_ink_ai4_preq_release(); // [INKGLUE MIXQ] no handoff crosses graph evals
             ggml_cuda_prefill_glue_reset(cuda_ctx);
+            ggml_cuda_lid_block_max_set(nullptr);
             // [ROUNDFIX] pooled-key GET_ROWS nodes the lightning indexer reads in place (ggml_cuda_lid_gather_plan)
             std::vector<uint8_t> lid_gather_skip;
             // [GDNDIRECT] final-state / checkpoint cpys the prefixed gated_delta_net launches replace
@@ -26865,6 +26871,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             g_ink_ring_skip = nullptr;
             ggml_cuda_ink_ai4_preq_release();
             ggml_cuda_prefill_glue_reset(cuda_ctx);
+            ggml_cuda_lid_block_max_set(nullptr);
             host_block.end("conv_ring_finish", nullptr);
             host_block.begin();
             ggml_cuda_moe_cache_hf_graph_end(*cuda_ctx);
