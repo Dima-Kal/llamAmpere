@@ -6561,6 +6561,8 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         }
     }
 
+    mtp_kvonly_reserve(mctx.get());
+
     const char * verify_env = getenv("LLAMA_RESERVE_VERIFY_ROWS");
     const int verify_rows = verify_env ? atoi(verify_env) : 0;
     if (verify_rows > 0) {
@@ -6644,6 +6646,52 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n", __func__, (t_end_us - t_start_us) / 1000.0,
                    ggml_backend_sched_get_n_copies(sched.get()));
     note_prompt_reserve();
+}
+
+bool llama_context::mtp_kvonly_eligible() const {
+    return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK && !model.no_alloc() &&
+            compute_peer != nullptr && compute_peer->nano_b1_cap && compute_peer->moe_cache != nullptr &&
+            !compute_peer->ub_loan_active && loras->empty() && llama_nemochonk_mtp_narrow_enabled(cparams);
+}
+
+// Choose the rows of store-only MTP catch-up ubatches (see llama_moe_reserve::nano_mtp_kvonly_max). The target's MoE cache
+// owns the free VRAM, so a rung counts only when its graph fits the GPU compute buffers that the reserves above left in
+// place (shared with the target or not). Host buffers may grow by the input rows; growing them here keeps decode() from it.
+void llama_context::mtp_kvonly_reserve(const llama_memory_context_i * mctx) {
+    mtp_kvonly_reserved = 0;
+    const uint32_t max_rows = std::min({ llama_moe_reserve::nano_mtp_kvonly_max(), cparams.n_ubatch, cparams.n_ctx });
+    if (max_rows <= 16 || !mtp_kvonly_eligible()) {
+        return;
+    }
+    size_t need = 0;
+    size_t have = 0;
+    const uint32_t rows = llama_moe_reserve::nano_mtp_kvonly_fit(max_rows, [&](uint32_t n) {
+        std::vector<size_t> sizes(backend_ptrs.size(), 0);
+        if (!graph_reserve(n, 1, 0, mctx, /*split_only=*/ true, sizes.data())) {
+            return false;
+        }
+        need = have = 0;
+        bool fits = true;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (ggml_backend_buft_is_host(backend_buft[i])) {
+                continue;
+            }
+            const size_t cur = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            need += sizes[i];
+            have += cur;
+            fits = fits && sizes[i] <= cur;
+        }
+        return fits;
+    });
+    if (rows > sched_reserve_tokens && graph_reserve(rows, 1, 0, mctx)) {
+        mtp_kvonly_reserved = rows;
+    }
+    static std::atomic<int64_t> logged{-1};
+    if (logged.exchange(mtp_kvonly_reserved) != (int64_t) mtp_kvonly_reserved) {
+        LLAMA_LOG_WARN("%s: [NANO-MTPWIDE] store-only MTP catch-up ubatch: %u rows (max %u, 0 = %u-row chunks), needs %.2f MiB "
+                "of the %.2f MiB device compute buffer (LLAMA_NANO_MTP_KVONLY_MAX=0 disables)\n", __func__,
+                mtp_kvonly_reserved, max_rows, sched_reserve_tokens, need / 1048576.0, have / 1048576.0);
+    }
 }
 
 void llama_context::synchronize() {
@@ -11973,7 +12021,7 @@ build_graph:
     // cudaStreamPerThread) once unused per-round get_state() snapshots are skipped. Never drain
     // while mtp_pipe has a pending/prequeued token-wait kernel on the stream.
     if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            !b1_cur.active && ubatch.n_tokens <= 16 &&
+            !b1_cur.active && ubatch.n_tokens <= std::max(16u, mtp_kvonly_reserved) && // wide store-only ubatches too
             sched_sync_pending && !ev_peer_h_nextn_only &&
             !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
         ggml_backend_sched_synchronize(sched.get());
@@ -15935,6 +15983,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         mtp_scratch_end();
     }
     sched_reserve();
+    if (mtp_kvonly_reserved > 0 && mtp_kvonly_eligible()) {
+        // after the reserve: it may have changed the rows that fit
+        const int8_t * out = balloc->get_batch().logits;
+        const uint32_t first_output = (uint32_t) (std::find_if(out, out + n_tokens_all, [](int8_t o) { return o != 0; }) - out);
+        balloc->set_split_lead(llama_moe_reserve::nano_mtp_kvonly_lead(n_tokens_all, first_output, turn_ubatch, mtp_kvonly_reserved),
+                mtp_kvonly_reserved);
+    }
     mtp_scratch_prepare(n_outputs_all == 0);
     pp_dec.mark("sched_reserve");
 
@@ -18027,7 +18082,8 @@ ggml_cgraph * llama_context::graph_reserve(
         n_outputs = std::min(n_outputs, uint32_t(LLAMA_MTP_QWEN4EXP_CHAIN_MAX));
     }
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1 || ((mtp_prefill_async || mtp_reserve_tight) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP));
+    GGML_ASSERT(n_outputs >= 1 || (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && (mtp_prefill_async || mtp_reserve_tight ||
+            (model.arch == LLM_ARCH_NEMOCHONK && llama_nemochonk_mtp_narrow_enabled(cparams)))));
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs;  // round to next multiple of n_seqs

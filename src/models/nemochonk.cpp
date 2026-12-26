@@ -142,10 +142,8 @@ bool llama_model_nano_hc_tail_enabled(const llama_model * model) {
     return model && model->arch == LLM_ARCH_NEMOCHONK && nc_fuse_tail_enabled() && nc_is_nano_variant(model->hparams);
 }
 
-static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
-    const auto & cp = params.cparams;
-    if (params.gtype != LLM_GRAPH_TYPE_DECODER_MTP || params.n_outputs != 0 || params.ubatch.n_tokens == 0 ||
-            cp.embeddings || cp.mtp_chain || cp.training || (cp.embeddings_nextn && !cp.embeddings_nextn_masked)) {
+bool llama_nemochonk_mtp_narrow_enabled(const llama_cparams & cp) {
+    if (cp.embeddings || cp.mtp_chain || cp.training || (cp.embeddings_nextn && !cp.embeddings_nextn_masked)) {
         return false;
     }
     const char * e = getenv("LLAMA_NANO_MTP_NARROW");
@@ -156,6 +154,11 @@ static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
         return strcmp(e, "0") != 0 && atoi(e) != 0;
     }
     return !ggml_defaults_legacy() && cp.n_seq_max == 1;
+}
+
+static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
+    return params.gtype == LLM_GRAPH_TYPE_DECODER_MTP && params.n_outputs == 0 && params.ubatch.n_tokens != 0 &&
+            llama_nemochonk_mtp_narrow_enabled(params.cparams);
 }
 
 // DSA prefill indexer path (LLAMA_NANO_IDX_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables):

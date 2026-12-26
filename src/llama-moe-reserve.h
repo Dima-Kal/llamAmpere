@@ -137,6 +137,41 @@ static inline uint32_t nano_norm_cap(uint32_t n_ctx, bool op_offload, bool nano_
     return base_cap;
 }
 
+// Store-only MTP catch-up on Nano B1 (K/V + indexer keys: no attention, no experts, no head) does not need the
+// nano_norm_cap() rows: its graph has no DSA scratch and no host expert to offload. LLAMA_NANO_MTP_KVONLY_MAX=N is the
+// largest such ubatch (default 512); 0, any N <= 16, or LLAMA_DEFAULTS=legacy keeps the nano_norm_cap() rows.
+static inline uint32_t nano_mtp_kvonly_max() {
+    const char * e = std::getenv("LLAMA_NANO_MTP_KVONLY_MAX");
+    if (e && e[0]) {
+        const long v = std::strtol(e, nullptr, 10);
+        return v > 16 ? (uint32_t) std::min(v, 4096l) : 0u;
+    }
+    return ggml_defaults_legacy() ? 0u : 512u;
+}
+
+// The largest rung (max_rows, then halves, above 16 rows) whose graph fits the compute memory that is already there; 0 = none.
+template <typename F>
+static inline uint32_t nano_mtp_kvonly_fit(uint32_t max_rows, F && fits) {
+    for (uint32_t rows = max_rows; rows > 16; rows /= 2) {
+        if (fits(rows)) {
+            return rows;
+        }
+    }
+    return 0;
+}
+
+// Leading rows of an MTP batch that may run as wide store-only ubatches: none of them has an output, and the rows after them
+// are exactly the last two base_rows-row ubatches of the stock split. So the output rows keep their ubatch (<= nano_norm_cap()),
+// and the SJ-KVaRN sealed ends before and after the last ubatch, which follow the starts of these two, are the stock ones.
+// first_output = n_rows: no output.
+static inline uint32_t nano_mtp_kvonly_lead(uint32_t n_rows, uint32_t first_output, uint32_t base_rows, uint32_t wide_rows) {
+    if (base_rows == 0 || wide_rows <= base_rows || n_rows <= 2*base_rows) {
+        return 0;
+    }
+    const uint32_t lead = ((n_rows - 1)/base_rows - 1)*base_rows;
+    return lead <= first_output ? lead : 0;
+}
+
 // [PP-DIRECT] Multi-GPU layer-split direct VRAM-cache prefill kill switch (LLAMA_MOE_CACHE_PP_DIRECT).
 // Default ON on multi-GPU (!ggml_defaults_legacy()); =0 disables, =1 forces ON even on 1 GPU.
 static constexpr size_t k_mgpu_pp_direct_max_topup_mib = 768; // 2x 24 GB at -c 262144: Nano is 742 MiB short

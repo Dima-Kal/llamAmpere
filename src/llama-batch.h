@@ -225,6 +225,10 @@ public:
     // memory whose per-ubatch state follows the cell of the ubatch start, e.g. the SJ-KVaRN sealed end)
     void set_split_pos_grid(uint32_t grid) { split_pos_grid = grid; }
 
+    // split_equal: the first n_rows rows of a batch with one sequence set go in ubatches of up to n_ubatch rows that end at
+    // row n_rows, the rest as asked (0 = off; ignored with a position grid or spots)
+    void set_split_lead(uint32_t n_rows, uint32_t n_ubatch) { split_lead_rows = n_rows; split_lead_ubatch = n_ubatch; }
+
     // armed in-call checkpoint positions (sorted ascending, empty = off): a ubatch never continues
     // past a token whose position matches a spot, so unaligned in-call checkpoint spots end a ubatch
     // cleanly for capture_ubatch()
@@ -286,6 +290,8 @@ private:
     void clear();
 
     uint32_t split_pos_grid = 0;
+    uint32_t split_lead_rows   = 0;
+    uint32_t split_lead_ubatch = 0;
     std::vector<llama_pos> split_pos_spots;
     bool     pos_jump_ok    = false;
     uint32_t split_cut      = 0;
