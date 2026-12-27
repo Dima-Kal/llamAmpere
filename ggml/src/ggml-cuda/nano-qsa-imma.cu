@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -47,6 +48,18 @@ static bool nano_qsa_imma_enabled() {
     return on;
 }
 
+// GGML_CUDA_NANO_QSA_T1=0 sends one-token batches back to k_nano_qsa_decode_imma. Read at each launch, for A/B tests.
+static bool nano_qsa_t1_enabled() {
+    const char * val = std::getenv("GGML_CUDA_NANO_QSA_T1");
+    return val == nullptr || val[0] == '\0' || nano_qsa_parse_env_on(val);
+}
+
+// GGML_CUDA_NANO_QSA_MULTI=0 sends batches of 2 to 4 tokens back to k_nano_qsa_decode_imma. Read at each launch.
+static bool nano_qsa_multi_enabled() {
+    const char * val = std::getenv("GGML_CUDA_NANO_QSA_MULTI");
+    return val == nullptr || val[0] == '\0' || nano_qsa_parse_env_on(val);
+}
+
 static std::atomic<bool>     g_nano_qsa_imma_logged{false};
 static std::atomic<bool>     g_nano_qsa_imma_atexit_reg{false};
 static std::atomic<uint64_t> g_nano_qsa_imma_runs{0};
@@ -54,6 +67,8 @@ static std::atomic<uint64_t> g_nano_qsa_imma_gather_runs{0};
 static std::atomic<uint64_t> g_nano_qsa_imma_mrange_runs{0};
 static std::atomic<uint64_t> g_nano_qsa_imma_rot_runs{0};
 static std::atomic<uint64_t> g_nano_qsa_imma_single_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_t1_runs{0};
+static std::atomic<uint64_t> g_nano_qsa_multi_runs{0};
 
 static void nano_qsa_imma_log_stats() {
     static std::atomic<bool> logged{false};
@@ -63,12 +78,14 @@ static void nano_qsa_imma_log_stats() {
     const uint64_t n = g_nano_qsa_imma_runs.load(std::memory_order_relaxed);
     if (n > 0) {
         std::fprintf(stderr,
-            "[NANO-QSA-IMMA] runs=%llu (gather=%llu mrange=%llu rot=%llu single=%llu)\n",
+            "[NANO-QSA-IMMA] runs=%llu (gather=%llu mrange=%llu rot=%llu single=%llu t1=%llu multi=%llu)\n",
             (unsigned long long) n,
             (unsigned long long) g_nano_qsa_imma_gather_runs.load(std::memory_order_relaxed),
             (unsigned long long) g_nano_qsa_imma_mrange_runs.load(std::memory_order_relaxed),
             (unsigned long long) g_nano_qsa_imma_rot_runs.load(std::memory_order_relaxed),
-            (unsigned long long) g_nano_qsa_imma_single_runs.load(std::memory_order_relaxed));
+            (unsigned long long) g_nano_qsa_imma_single_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_qsa_t1_runs.load(std::memory_order_relaxed),
+            (unsigned long long) g_nano_qsa_multi_runs.load(std::memory_order_relaxed));
         std::fflush(stderr);
     }
 }
@@ -660,9 +677,324 @@ static __global__ void __launch_bounds__(256, 3) k_nano_qsa_decode_imma(
 #endif
 }
 
+// Single-token kernel: same integer products and float order as k_nano_qsa_decode_imma, so the scores are bit-identical.
+// The key side takes the 16 rows of the MMA and 4 heads x {high, low} take its 8 columns, so one MMA covers 16 keys.
+// 16 packed Q8_0 rows are exactly 17 cache lines: a warp issues all of them before it uses the first one.
+// A warp owns one 64-key tile, the unit in which k_nano_qsa_decode_imma rescores keys with a non-finite scale.
+constexpr int NANO_QSA_T1_NWARPS = 4;
+constexpr int NANO_QSA_T1_TILE   = 64;
+
+static __global__ void __launch_bounds__(NANO_QSA_T1_NWARPS * 32, 3) k_nano_qsa_decode_t1(
+        const float    * __restrict__ Q,
+        const uint32_t * __restrict__ K,
+        const float    * __restrict__ W,
+        const half     * __restrict__ M,
+        float          * __restrict__ dst,
+        const int64_t                 n_kv,
+        const size_t                  nbq1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int N_HEAD    = 4;
+    constexpr int ROW_WORDS = 34; // 4 blocks of 34 bytes
+    constexpr int BATCH     = 16;
+    constexpr int LINES     = BATCH * ROW_WORDS / 32;
+
+    const int i_warp = (int) threadIdx.y;
+    const int lane   = (int) threadIdx.x;
+    const int g      = lane >> 2; // keys g and g + 8 of a batch, query column g
+    const int c      = lane & 3;  // head c of the result
+
+    __shared__ __align__(16) uint32_t s_q[N_HEAD][2][32]; // [head][high, low]
+    __shared__ float    s_dq[N_HEAD][4];
+    __shared__ float    s_w[16];
+    __shared__ __align__(16) uint32_t s_k[NANO_QSA_T1_NWARPS][BATCH * ROW_WORDS];
+
+    bool q_nonfinite = false;
+    for (int h = i_warp; h < N_HEAD; h += NANO_QSA_T1_NWARPS) {
+        const float4 qv = ((const float4 *) ((const char *) Q + (size_t) h * nbq1))[lane];
+        uint32_t qhi_w, qlo_w;
+        float    dq_b;
+        q_nonfinite |= nano_qsa_quant_q_row_warp<false>(qv, lane, qhi_w, qlo_w, dq_b);
+        s_q[h][0][lane] = qhi_w;
+        s_q[h][1][lane] = qlo_w;
+        if ((lane & 7) == 0) {
+            s_dq[h][lane >> 3] = dq_b;
+        }
+        if (lane == 0) {
+            s_w[h] = W[h];
+        }
+    }
+    const bool any_q_nonfinite = __syncthreads_or(q_nonfinite) != 0;
+
+    uint32_t qb[4][2];
+    float    dq[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        qb[b][0] = s_q[g >> 1][g & 1][b * 8 + c];
+        qb[b][1] = s_q[g >> 1][g & 1][b * 8 + c + 4];
+        dq[b]    = s_dq[c][b];
+    }
+    const float w = s_w[c];
+
+    const int64_t start_kv = ((int64_t) blockIdx.x * NANO_QSA_T1_NWARPS + i_warp) * NANO_QSA_T1_TILE;
+    const int64_t end_kv   = start_kv + NANO_QSA_T1_TILE < n_kv ? start_kv + NANO_QSA_T1_TILE : n_kv;
+
+    bool nonfinite = any_q_nonfinite;
+    for (int64_t kv = start_kv; kv < end_kv && !any_q_nonfinite; kv += BATCH) {
+        const uint32_t * kp    = K + kv * ROW_WORDS;
+        const int        n_key = n_kv - kv < BATCH ? (int) (n_kv - kv) : BATCH;
+
+        uint32_t line[LINES];
+#pragma unroll
+        for (int i = 0; i < LINES; ++i) {
+            line[i] = i * 32 + lane < n_key * ROW_WORDS ? __ldcs(kp + i * 32 + lane) : 0u;
+        }
+        const bool out0 = c == 0 && g     < n_key;
+        const bool out1 = c == 0 && g + 8 < n_key;
+        const half m0   = out0 ? M[kv + g]     : half{};
+        const half m1   = out1 ? M[kv + g + 8] : half{};
+
+        uint32_t * sk = s_k[i_warp];
+#pragma unroll
+        for (int i = 0; i < LINES; ++i) {
+            sk[i * 32 + lane] = line[i];
+        }
+        __syncwarp();
+
+        const uint32_t * k0 = sk + g * ROW_WORDS;
+        const uint32_t * k1 = k0 + 8 * ROW_WORDS;
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            // block b starts at byte 34 * b: a half scale, then 32 key bytes. Even blocks straddle the words.
+            const int  off  = b * 34;
+            const int  wq   = (off + 2) / 4;
+            const bool odd  = (b & 1) != 0;
+            const auto word = [&](const uint32_t * k, const int i) {
+                return odd ? k[wq + i] : __funnelshift_r(k[wq + i], k[wq + i + 1], 16);
+            };
+            const auto scale = [&](const uint32_t * k) {
+                const uint16_t u = (uint16_t) (k[off / 4] >> (odd ? 16 : 0));
+                half h;
+                memcpy(&h, &u, sizeof(h));
+                return __half2float(h);
+            };
+            const uint32_t a[4] = { word(k0, c), word(k1, c), word(k0, c + 4), word(k1, c + 4) };
+            const float dk0 = scale(k0);
+            const float dk1 = scale(k1);
+            nonfinite |= !isfinite(dk0) || !isfinite(dk1);
+
+            int d[4];
+            nano_qsa_mma_s8(d, a, qb[b][0], qb[b][1]);
+            const float d0 = (float) d[0] + NANO_QSA_INV_254 * (float) d[1];
+            const float d1 = (float) d[2] + NANO_QSA_INV_254 * (float) d[3];
+            acc0 = fmaf(d0 * dq[b], dk0, acc0);
+            acc1 = fmaf(d1 * dq[b], dk1, acc1);
+        }
+
+        const auto reduce_4h = [](const float v) {
+            const float v1 = __shfl_down_sync(0xffffffffu, v, 1);
+            const float v2 = __shfl_down_sync(0xffffffffu, v, 2);
+            const float v3 = __shfl_down_sync(0xffffffffu, v, 3);
+            return ((v + v1) + v2) + v3;
+        };
+        const float s0 = reduce_4h((acc0 > 0.0f ? acc0 : 0.0f) * w);
+        const float s1 = reduce_4h((acc1 > 0.0f ? acc1 : 0.0f) * w);
+        if (out0) {
+            dst[kv + g] = nano_qsa_add_mask(s0, __half2float(m0));
+        }
+        if (out1) {
+            dst[kv + g + 8] = nano_qsa_add_mask(s1, __half2float(m1));
+        }
+    }
+
+    if (__any_sync(0xffffffffu, nonfinite)) {
+        __syncwarp(); // the fallback overwrites scores written by other lanes
+        for (int64_t kv = start_kv; kv < end_kv; kv += 8) {
+            nano_qsa_warp_nonfinite_fallback<false>(
+                Q, (const char *) K, M, dst, 1, n_kv, 0, 0, nbq1, 0, 0, ROW_WORDS * 4,
+                0, 0, 1, false, nullptr, 0, lane, kv, 1u, s_w, nullptr);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_kv, nbq1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// k_nano_qsa_decode_t1 for n_tok = 2..4 query rows (speculative verify). Every key is read and unpacked once, then one MMA
+// per token scores it. Scores are bit-identical to k_nano_qsa_decode_imma, which also rescores the keys of all tokens
+// when one query or one key scale is not finite. The mask has one row per token, so it carries the causal limit of each.
+template <int n_tok>
+static __global__ void __launch_bounds__(NANO_QSA_T1_NWARPS * 32, 3) k_nano_qsa_decode_multi(
+        const float    * __restrict__ Q,
+        const uint32_t * __restrict__ K,
+        const float    * __restrict__ W,
+        const half     * __restrict__ M,
+        float          * __restrict__ dst,
+        const int64_t                 n_kv,
+        const size_t                  nb1,
+        const size_t                  nbq1,
+        const size_t                  nbq2,
+        const size_t                  nbw1,
+        const size_t                  nbm1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int N_HEAD    = 4;
+    constexpr int ROW_WORDS = 34; // 4 blocks of 34 bytes
+    constexpr int BATCH     = 16;
+    constexpr int LINES     = BATCH * ROW_WORDS / 32;
+
+    const int i_warp = (int) threadIdx.y;
+    const int lane   = (int) threadIdx.x;
+    const int g      = lane >> 2; // keys g and g + 8 of a batch, query column g
+    const int c      = lane & 3;  // head c of the result
+
+    __shared__ __align__(16) uint32_t s_q[n_tok * N_HEAD][2][32]; // [token, head][high, low]
+    __shared__ float    s_dq[n_tok * N_HEAD][4];
+    __shared__ float    s_w[16];
+    __shared__ __align__(16) uint32_t s_k[NANO_QSA_T1_NWARPS][BATCH * ROW_WORDS];
+
+    bool q_nonfinite = false;
+    for (int qr = i_warp; qr < n_tok * N_HEAD; qr += NANO_QSA_T1_NWARPS) {
+        const int t = qr / N_HEAD;
+        const int h = qr % N_HEAD;
+        const float4 qv = ((const float4 *) ((const char *) Q + (size_t) t * nbq2 + (size_t) h * nbq1))[lane];
+        uint32_t qhi_w, qlo_w;
+        float    dq_b;
+        q_nonfinite |= nano_qsa_quant_q_row_warp<false>(qv, lane, qhi_w, qlo_w, dq_b);
+        s_q[qr][0][lane] = qhi_w;
+        s_q[qr][1][lane] = qlo_w;
+        if ((lane & 7) == 0) {
+            s_dq[qr][lane >> 3] = dq_b;
+        }
+        if (lane == 0) {
+            s_w[qr] = ((const float *) ((const char *) W + (size_t) t * nbw1))[h];
+        }
+    }
+    const bool any_q_nonfinite = __syncthreads_or(q_nonfinite) != 0;
+
+    uint32_t qb[n_tok][4][2];
+    float    dq[n_tok][4];
+    float    w[n_tok];
+#pragma unroll
+    for (int t = 0; t < n_tok; ++t) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            qb[t][b][0] = s_q[t * N_HEAD + (g >> 1)][g & 1][b * 8 + c];
+            qb[t][b][1] = s_q[t * N_HEAD + (g >> 1)][g & 1][b * 8 + c + 4];
+            dq[t][b]    = s_dq[t * N_HEAD + c][b];
+        }
+        w[t] = s_w[t * N_HEAD + c];
+    }
+
+    const int64_t start_kv = ((int64_t) blockIdx.x * NANO_QSA_T1_NWARPS + i_warp) * NANO_QSA_T1_TILE;
+    const int64_t end_kv   = start_kv + NANO_QSA_T1_TILE < n_kv ? start_kv + NANO_QSA_T1_TILE : n_kv;
+
+    bool nonfinite = any_q_nonfinite;
+    for (int64_t kv = start_kv; kv < end_kv && !any_q_nonfinite; kv += BATCH) {
+        const uint32_t * kp    = K + kv * ROW_WORDS;
+        const int        n_key = n_kv - kv < BATCH ? (int) (n_kv - kv) : BATCH;
+
+        uint32_t line[LINES];
+#pragma unroll
+        for (int i = 0; i < LINES; ++i) {
+            line[i] = i * 32 + lane < n_key * ROW_WORDS ? __ldcs(kp + i * 32 + lane) : 0u;
+        }
+        const bool out0 = c == 0 && g     < n_key;
+        const bool out1 = c == 0 && g + 8 < n_key;
+        half m[n_tok][2];
+#pragma unroll
+        for (int t = 0; t < n_tok; ++t) {
+            const half * mt = (const half *) ((const char *) M + (size_t) t * nbm1) + kv + g;
+            m[t][0] = out0 ? mt[0] : half{};
+            m[t][1] = out1 ? mt[8] : half{};
+        }
+
+        uint32_t * sk = s_k[i_warp];
+#pragma unroll
+        for (int i = 0; i < LINES; ++i) {
+            sk[i * 32 + lane] = line[i];
+        }
+        __syncwarp();
+
+        const uint32_t * k0 = sk + g * ROW_WORDS;
+        const uint32_t * k1 = k0 + 8 * ROW_WORDS;
+        float acc[n_tok][2] = {{ 0.0f }};
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            // block b starts at byte 34 * b: a half scale, then 32 key bytes. Even blocks straddle the words.
+            const int  off  = b * 34;
+            const int  wq   = (off + 2) / 4;
+            const bool odd  = (b & 1) != 0;
+            const auto word = [&](const uint32_t * k, const int i) {
+                return odd ? k[wq + i] : __funnelshift_r(k[wq + i], k[wq + i + 1], 16);
+            };
+            const auto scale = [&](const uint32_t * k) {
+                const uint16_t u = (uint16_t) (k[off / 4] >> (odd ? 16 : 0));
+                half h;
+                memcpy(&h, &u, sizeof(h));
+                return __half2float(h);
+            };
+            const uint32_t a[4] = { word(k0, c), word(k1, c), word(k0, c + 4), word(k1, c + 4) };
+            const float dk0 = scale(k0);
+            const float dk1 = scale(k1);
+            nonfinite |= !isfinite(dk0) || !isfinite(dk1);
+
+#pragma unroll
+            for (int t = 0; t < n_tok; ++t) {
+                int d[4];
+                nano_qsa_mma_s8(d, a, qb[t][b][0], qb[t][b][1]);
+                const float d0 = (float) d[0] + NANO_QSA_INV_254 * (float) d[1];
+                const float d1 = (float) d[2] + NANO_QSA_INV_254 * (float) d[3];
+                acc[t][0] = fmaf(d0 * dq[t][b], dk0, acc[t][0]);
+                acc[t][1] = fmaf(d1 * dq[t][b], dk1, acc[t][1]);
+            }
+        }
+
+        const auto reduce_4h = [](const float v) {
+            const float v1 = __shfl_down_sync(0xffffffffu, v, 1);
+            const float v2 = __shfl_down_sync(0xffffffffu, v, 2);
+            const float v3 = __shfl_down_sync(0xffffffffu, v, 3);
+            return ((v + v1) + v2) + v3;
+        };
+#pragma unroll
+        for (int t = 0; t < n_tok; ++t) {
+            const float s0 = reduce_4h((acc[t][0] > 0.0f ? acc[t][0] : 0.0f) * w[t]);
+            const float s1 = reduce_4h((acc[t][1] > 0.0f ? acc[t][1] : 0.0f) * w[t]);
+            float * dt = (float *) ((char *) dst + (size_t) t * nb1) + kv + g;
+            if (out0) {
+                dt[0] = nano_qsa_add_mask(s0, __half2float(m[t][0]));
+            }
+            if (out1) {
+                dt[8] = nano_qsa_add_mask(s1, __half2float(m[t][1]));
+            }
+        }
+    }
+
+    if (__any_sync(0xffffffffu, nonfinite)) {
+        __syncwarp(); // the fallback overwrites scores written by other lanes
+        for (int64_t kv = start_kv; kv < end_kv; kv += 8) {
+            nano_qsa_warp_nonfinite_fallback<false>(
+                Q, (const char *) K, M, dst, n_tok, n_kv, nb1, 0, nbq1, nbq2, 0, ROW_WORDS * 4,
+                nbm1, 0, 1, false, nullptr, 0, lane, kv, (1u << n_tok) - 1u, s_w, nullptr);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_kv, nb1, nbq1, nbq2, nbw1, nbm1);
+    NO_DEVICE_CODE;
+#endif
+}
+
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 } // namespace
+
+uint64_t ggml_cuda_nano_qsa_t1_launches() {
+    return g_nano_qsa_t1_runs.load(std::memory_order_relaxed);
+}
+
+uint64_t ggml_cuda_nano_qsa_multi_launches() {
+    return g_nano_qsa_multi_runs.load(std::memory_order_relaxed);
+}
 
 bool ggml_cuda_nano_qsa_decode_imma_try(
         ggml_backend_cuda_context & ctx,
@@ -720,6 +1052,39 @@ bool ggml_cuda_nano_qsa_decode_imma_try(
     }
     if (single_pass) {
         g_nano_qsa_imma_single_runs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (n_batch == 1 && n_stream == 1 && !mrange && !rotate && !single_pass && krows == nullptr &&
+            kstride == ggml_row_size(GGML_TYPE_Q8_0, 128) && nano_qsa_t1_enabled()) {
+        constexpr int keys_per_block = NANO_QSA_T1_NWARPS * NANO_QSA_T1_TILE;
+        g_nano_qsa_t1_runs.fetch_add(1, std::memory_order_relaxed);
+        const dim3 grid((unsigned) ((n_kv + keys_per_block - 1) / keys_per_block));
+        const dim3 block(32, NANO_QSA_T1_NWARPS);
+        k_nano_qsa_decode_t1<<<grid, block, 0, ctx.stream()>>>(
+            (const float *) q->data, (const uint32_t *) kp, (const float *) w->data, (const half *) m->data,
+            (float *) dst->data, n_kv, q->nb[1]);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    if (n_batch >= 2 && n_stream == 1 && !mrange && !rotate && !single_pass && krows == nullptr &&
+            kstride == ggml_row_size(GGML_TYPE_Q8_0, 128) && nano_qsa_multi_enabled()) {
+        constexpr int keys_per_block = NANO_QSA_T1_NWARPS * NANO_QSA_T1_TILE;
+        g_nano_qsa_multi_runs.fetch_add(1, std::memory_order_relaxed);
+        const auto launch = [&](auto n_tok_tag) {
+            const dim3 grid((unsigned) ((n_kv + keys_per_block - 1) / keys_per_block));
+            const dim3 block(32, NANO_QSA_T1_NWARPS);
+            k_nano_qsa_decode_multi<decltype(n_tok_tag)::value><<<grid, block, 0, ctx.stream()>>>(
+                (const float *) q->data, (const uint32_t *) kp, (const float *) w->data, (const half *) m->data,
+                (float *) dst->data, n_kv, dst->nb[1], q->nb[1], q->nb[2], w->nb[1], m->nb[1]);
+        };
+        switch (n_batch) {
+            case 2:  launch(std::integral_constant<int, 2>{}); break;
+            case 3:  launch(std::integral_constant<int, 3>{}); break;
+            default: launch(std::integral_constant<int, 4>{}); break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
     }
 
     const dim3 grid((unsigned) n_kv_blocks, 1, (unsigned) n_stream);
