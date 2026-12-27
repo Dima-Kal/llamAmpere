@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <stdexcept>
@@ -2121,10 +2122,12 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
     return !ok;
 }
 
-// NemoChonk (plain RoPE) with an image in the prompt and the MTP driver: text, an embedding-only batch (the image), text. The
-// driver leaves the image out of the draft cache, so the text after it starts past the last position stored there; that batch must
-// be accepted (llama_set_pos_jump_ok) and the drafter must still draft.
-static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
+// NemoChonk (plain RoPE) with an image in the prompt and the MTP driver: text, an embedding-only batch (the image), then the text
+// batches of n_after. The driver leaves the image out of the draft cache, so the text after it starts past the last position stored
+// there; that batch must be accepted (llama_set_pos_jump_ok) and the drafter must still draft. The driver also holds catch-up rows
+// back (defer): rows from both sides of the image, or the rows before it and the first draft row, must not share a draft batch.
+static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev, const char * name,
+        const llama_pos n_text, const llama_pos n_img, const std::vector<llama_pos> & n_after) {
     const llm_arch arch = LLM_ARCH_NEMOCHONK;
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
     {
@@ -2157,8 +2160,7 @@ static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
     }
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     const uint32_t n_embd  = llama_model_n_embd_inp(model.get());
-    const llama_pos n_text = 8, n_img = 5;
-    const llama_pos n_all  = 2*n_text + n_img;
+    const llama_pos n_all  = std::accumulate(n_after.begin(), n_after.end(), n_text + n_img);
     llama_tokens prompt((size_t) n_all, 0);
     std::vector<float> img((size_t) n_img*n_embd);
     std::mt19937 gen(seed);
@@ -2173,16 +2175,16 @@ static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
             at = what;
         }
     };
-    auto text = [&](llama_pos p0) {
+    auto text = [&](llama_pos p0, llama_pos n) {
         common_batch batch(tgt.get());
-        for (llama_pos p = p0; p < p0 + n_text; ++p) {
+        for (llama_pos p = p0; p < p0 + n; ++p) {
             prompt[p] = (llama_token) ((7*p + 3) % n_vocab);
             batch.add(prompt[p], p, 0, true);
         }
         return batch;
     };
     {
-        common_batch batch = text(0);
+        common_batch batch = text(0, n_text);
         run("the text before the image", batch);
     }
     {
@@ -2193,13 +2195,26 @@ static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
         }
         run("the image", batch);
     }
-    {
-        common_batch batch = text(n_text + n_img);
+    // the next row is paired with the hidden state of the last image row, not with the one before the image
+    bool carry = false;
+    if (ok) {
+        const float * h = llama_get_embeddings_nextn_ith(tgt.get(), n_img - 1);
+        const auto  * b = (const uint8_t *) h;
+        std::vector<uint8_t> state;
+        common_speculative_get_state(spec.get(), 0, state);
+        carry = h && std::search(state.begin(), state.end(), b, b + llama_model_n_embd_nextn(model.get())*sizeof(float)) != state.end();
+    }
+    int32_t i_last = n_img - 1;
+    llama_pos p0 = n_text + n_img;
+    for (const llama_pos n : n_after) {
+        common_batch batch = text(p0, n);
         run("the text after the image", batch);
+        p0    += n;
+        i_last = n - 1;
     }
     llama_tokens draft;
     if (ok) {
-        const float * l = llama_get_logits_ith(tgt.get(), n_text - 1);
+        const float * l = llama_get_logits_ith(tgt.get(), i_last);
         common_params_sampling sampling;
         sampling.temp = 0.0f;
         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
@@ -2216,7 +2231,11 @@ static int test_nemochonk_mtp_image_gap(const size_t seed, const float stdev) {
             at = "the draft after the image";
         }
     }
-    printf("nemochonk MTP driver, text + image + text: %s%s, %zu drafted %s\n", ok ? "accepted" : "failed at ", at, draft.size(), ok ? "OK" : "FAIL");
+    if (ok && !carry) {
+        ok = false;
+        at = "the hidden state of the last image row";
+    }
+    printf("nemochonk MTP driver, %s: %s%s, %zu drafted %s\n", name, ok ? "accepted" : "failed at ", at, draft.size(), ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -3246,7 +3265,10 @@ int main(int argc, char ** argv) {
             rc |= test_nemochonk_multiseq(seed, stdev) != 0;
             rc |= test_nemochonk_rollback(seed, stdev) != 0;
             rc |= test_nemochonk_mtp(seed, stdev) != 0;
-            rc |= test_nemochonk_mtp_image_gap(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp_image_gap(seed, stdev, "text + image + text", 8, 5, { 8 }) != 0;
+            // the last batch is too long to defer: it flushes the rows held back on both sides of the image
+            rc |= test_nemochonk_mtp_image_gap(seed, stdev, "text + image + text + long text", 16, 32, { 8, 63 }) != 0;
+            rc |= test_nemochonk_mtp_image_gap(seed, stdev, "text + image", 16, 32, {}) != 0;
             rc |= test_nemochonk_mtp_draft_topk(seed, stdev, true) != 0;
             rc |= test_nemochonk_mtp_draft_topk(seed, stdev, false) != 0;
             rc |= test_nemochonk_mtp_narrow(seed, stdev) != 0;
