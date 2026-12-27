@@ -25381,21 +25381,31 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
     reset_graphs_and_trim(/* do_trim */ true);
     free_now = llama_vram_ledger::dev_free(dev);
 
-    // 2. Cooperatively borrow from non-elastic C++ MoE expert cache on this device (strictly reversible;
-    //    skip _Elastic VMM banks and scheduler MoE trim whose teardown uses device-wide cudaDeviceSynchronize(),
-    //    never drops active prompt KV or draft KV history)
+    // 2. Cooperatively borrow from single-device C++ MoE expert cache on this device (strictly reversible;
+    //    never drops active prompt KV or draft KV history). For elastic VMM-backed caches, prefer partial
+    //    suspend_keep() so hot experts stay mapped and only the needed delta is unmapped and refilled.
+    //    LLAMA_VISION_BORROW_ELASTIC=0 (or LLAMA_DEFAULTS=legacy) restores the non-elastic-only gate.
     auto moe_stream_safe_on_dev = [&]() -> bool {
-        if (!moe_cache || moe_cache->elastic_capable()) {
-            return false; // elastic-capable caches can invoke device-wide cudaDeviceSynchronize() on teardown/resume
+        if (!moe_cache) {
+            return false;
+        }
+        static const bool allow_elastic = [] {
+            const char * e = getenv("LLAMA_VISION_BORROW_ELASTIC");
+            return e ? (atoi(e) != 0) : !ggml_defaults_legacy();
+        }();
+        if (!allow_elastic && moe_cache->elastic_capable()) {
+            return false;
         }
         bool on_dev = false;
         for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
             if (sz == 0 || ggml_backend_buft_is_host(buft)) {
                 continue;
             }
-            const char * bname = ggml_backend_buft_name(buft);
-            if (bname != nullptr && std::strstr(bname, "_Elastic") != nullptr) {
-                return false;
+            if (!allow_elastic) {
+                const char * bname = ggml_backend_buft_name(buft);
+                if (bname != nullptr && std::strstr(bname, "_Elastic") != nullptr) {
+                    return false;
+                }
             }
             if (ggml_backend_buft_get_device(buft) != dev) {
                 return false; // suspend() releases banks across all devices; only suspend single-device caches on `dev`
@@ -25405,8 +25415,8 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
         return on_dev;
     };
 
-    if (free_now < target_free && moe_cache && !moe_cache->suspended() && !(ink_stream && ink_stream->armed()) &&
-            !kv_stream_phase_arena.configured && moe_stream_safe_on_dev() &&
+    if (free_now < target_free && moe_cache && !moe_cache->suspended() && !b1_ctx_moe_suspended &&
+            !(ink_stream && ink_stream->armed()) && !kv_stream_phase_arena.configured && moe_stream_safe_on_dev() &&
             (sched_stream_released || sched_mark_stream_reserve()) && reset_graphs_and_trim(/* do_trim */ true)) {
         for (auto & r : gf_res_prev) {
             r.reset();
@@ -25414,8 +25424,23 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
         gf_res_prev_active = nullptr;
         free_now = llama_vram_ledger::dev_free(dev);
         if (free_now < target_free) {
-            const size_t orig_sz   = moe_cache->size();
-            const size_t freed_moe = moe_cache->suspend();
+            const size_t orig_sz = moe_cache->size();
+            size_t freed_moe = 0;
+            if (moe_cache->elastic_capable()) {
+                const size_t need_from_cache = target_free > free_now ? (target_free - free_now) : 0;
+                const size_t unmap_want      = need_from_cache + (size_t(128) << 20);
+                if (orig_sz > unmap_want + (size_t(256) << 20)) {
+                    freed_moe = moe_cache->suspend_keep(orig_sz - unmap_want);
+                    free_now  = llama_vram_ledger::dev_free(dev);
+                    if (free_now < target_free) {
+                        freed_moe += moe_cache->suspend();
+                    }
+                } else {
+                    freed_moe = moe_cache->suspend();
+                }
+            } else {
+                freed_moe = moe_cache->suspend();
+            }
             vram_borrow_state.moe_cache_suspended = true;
             vram_borrow_state.moe_orig_size       = orig_sz;
             vram_borrow_state.moe_suspended_bytes = freed_moe;
