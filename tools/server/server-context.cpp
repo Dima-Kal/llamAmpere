@@ -11380,6 +11380,25 @@ private:
         }
     }
 
+    // decode() can throw after the target decode (e.g. a failed drafter), before a finished prompt switches both contexts
+    // to generation. That switch returns the prompt scratch and refills the experts lent to it: run it here, so the
+    // next request does not start on a half-switched context. The target switches even if an earlier step throws
+    void decode_abort_cleanup() {
+        const auto run = [](const std::function<void()> & fn) {
+            try {
+                fn();
+            } catch (const std::exception & e) {
+                SRV_ERR("cleanup after a failed decode: %s\n", e.what());
+            }
+        };
+        run([&]() { selfcommit_sync_release(); });
+        run([&]() { llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0); });
+        if (ctx_dft) {
+            run([&]() { llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_GENERATION); });
+        }
+        run([&]() { llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_GENERATION); });
+    }
+
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
@@ -11847,6 +11866,7 @@ private:
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
+                decode_abort_cleanup();
                 chunkstall_round_ok = false;
                 break; // stop any further processing
             }

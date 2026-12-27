@@ -4733,6 +4733,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_batch_free(batch);
     }
 
+    // last deferred position of seq_id, -1 when it has no deferred rows
+    llama_pos deferred_pos_max(llama_seq_id seq_id) const {
+        llama_pos res = -1;
+        for (size_t k = 0; k < defer.pos.size(); ++k) {
+            if (defer.seq[k] == seq_id) {
+                res = std::max(res, defer.pos[k]);
+            }
+        }
+        return res;
+    }
+
     // decode deferred catch-up rows standalone (no logits); used when no draft decode
     // follows to absorb them
     bool flush_deferred() {
@@ -4780,8 +4791,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // fork: Restoring several sequences can exceed one decode batch's deferred-row capacity.
         const size_t capacity = std::min(batch_capacity, ubatch_capacity);
-        for (size_t k0 = 0; k0 < defer.tok.size(); k0 += capacity) {
-            const size_t end = std::min(k0 + capacity, defer.tok.size());
+        std::vector<llama_pos> pos_last(n_seq);
+        for (size_t k0 = 0, end = 0; k0 < defer.tok.size(); k0 = end) {
+            // a decode batch cannot hold a position gap (a media chunk the draft cache skips): start a new one there
+            std::fill(pos_last.begin(), pos_last.end(), -1);
+            for (end = k0; end < std::min(k0 + capacity, defer.tok.size()); ++end) {
+                llama_pos & last = pos_last[defer.seq[end]];
+                if (last >= 0 && defer.pos[end] > last + 1) {
+                    break;
+                }
+                last = defer.pos[end];
+            }
             if (use_dev_h_nextn && defer_on_dev) {
                 batch_chain.clear();
                 for (size_t k = k0; k < end; ++k) {
@@ -5169,15 +5189,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max_mem = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-        llama_pos pos_max_defer = -1;
-        if (defer_enabled) {
-            for (size_t k = 0; k < defer.pos.size(); ++k) {
-                if (defer.seq[k] == seq_id) {
-                    pos_max_defer = std::max(pos_max_defer, defer.pos[k]);
-                }
-            }
-        }
-        const llama_pos pos_max = std::max(pos_max_mem, pos_max_defer);
+        const llama_pos pos_max = std::max(pos_max_mem, deferred_pos_max(seq_id));
 
         const bool intentionally_empty = prompt_keep == 0 &&
                 seq_id >= 0 && seq_id < (llama_seq_id) prompt_skipped_seq.size() && prompt_skipped_seq[seq_id] > 0;
@@ -5193,7 +5205,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    // process() skips an embedding batch
+    // process() takes only the hidden state of an embedding batch
     bool needs_embd_rows() const override { return false; }
 
     bool draft_ahead_enabled() const override {
@@ -5416,9 +5428,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         // TODO: how to make it work with vision tokens?
-        if (batch_in.token == nullptr || batch_in.embd != nullptr) {
-            return true;
-        }
+        // the draft cache skips the media rows; only the carry advances, to the hidden state of the last one
+        const bool is_media = batch_in.token == nullptr || batch_in.embd != nullptr;
 
         const int32_t n_tokens = batch_in.n_tokens;
 
@@ -5504,8 +5515,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool dev_h_ready = use_dev_h_nextn && !use_handoff && llama_h_nextn_dev_last_valid(ctx_tgt);
 
         // [MTPPROMPT] skip a single-sequence prompt chunk that ends before the kept tail while the draft memory is still empty
-        bool skip_call = false;
-        if (prompt_keep >= 0 && one_seq && !is_mem_shared) {
+        bool skip_call = is_media;
+        if (!is_media && prompt_keep >= 0 && one_seq && !is_mem_shared) {
             const llama_seq_id s0 = batch_in.seq_id[0][0];
             const int32_t n_prompt = s0 >= 0 && s0 < (llama_seq_id) prompt_len_hint.size() ? prompt_len_hint[s0] : -1;
             const llama_pos p1 = batch_in.pos[n_tokens - 1];
@@ -5573,8 +5584,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // carry only (below)
         } else if (!is_mem_shared && defer_enabled && n_tokens <= defer_cap && !use_handoff) {
             // defer the catch-up rows; the first draft decode absorbs them, which saves
-            // one eval per round. Flush first if rows from an undrafted round remain.
-            if (!defer.tok.empty() && (int32_t) defer.tok.size() + n_tokens > defer_cap) {
+            // one eval per round. Flush first if rows from an undrafted round remain, or if
+            // these rows continue past a media chunk: one draft batch cannot hold that gap.
+            bool gap = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && !defer.tok.empty(); ++seq_id) {
+                const llama_pos pos_last = i_batch_beg[seq_id] >= 0 ? deferred_pos_max(seq_id) : -1;
+                gap = gap || (pos_last >= 0 && pos_last + 1 < batch_in.pos[i_batch_beg[seq_id]]);
+            }
+            if (gap || (!defer.tok.empty() && (int32_t) defer.tok.size() + n_tokens > defer_cap)) {
                 if (!flush_deferred()) {
                     return false;
                 }
@@ -6086,6 +6103,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const bool pipestop_round = pipestop_on && !cdepth;
         const auto & ps_cfg = common_q4s_pipestop::cfg();
+
+        // The deferred rows join the first draft batch, which cannot hold a position gap: when a media chunk sits
+        // between them and the draft, decode them on their own. Rows at or past pos0 are rejected candidates.
+        if (any_drafting && !defer.tok.empty()) {
+            bool gap = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    drop_deferred_from(seq_id, dparams[seq_id].pos0);
+                    const llama_pos pos_last = deferred_pos_max(seq_id);
+                    gap = gap || (pos_last >= 0 && pos_last + 1 < dparams[seq_id].pos0);
+                }
+            }
+            if (gap) {
+                if (!flush_deferred()) {
+                    return;
+                }
+                common_batch_clear(batch);
+            }
+        }
 
         if (chain_graph && chain_qwen4exp && any_drafting) {
             const bool q4p_round = common_speculative_q4p_round_enabled();
@@ -8817,7 +8853,7 @@ bool common_speculative_media_jump_ok(const common_speculative * spec) {
         switch (impl->type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: // process_range() skips an image batch
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: // process_range() keeps an image batch out of the draft cache
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
                 block = true;
                 break;
