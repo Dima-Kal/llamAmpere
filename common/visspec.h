@@ -18,9 +18,9 @@
 //   - verify: unchanged. The target decodes the drafted tokens at its own positions with the image in its cache;
 //     the drafter never sees image features, only the text rows' target features, which carry the image.
 // It applies to a block drafter with its own context whose cache is not SJ-KVaRN (the 24dense DSpine drafter with
-// tq5_0/turbo4 draft KV), and to the MTP head: its process_range() skips an image batch, and its draft cache, SJ-KVaRN
-// included, takes the position jump (GitHub #50). After the image the MTP head pairs the first text row with the hidden
-// state of the last row before the image. With the flag on, the drafter's "pos_max < N-1" completeness warning compares
+// tq5_0/turbo4 draft KV), and to the MTP head: its process_range() keeps an image batch out of the draft cache, and that
+// cache, SJ-KVaRN included, takes the position jump (GitHub #50). After the image the MTP head pairs the first text row
+// with the hidden state of the last image row. With the flag on, the drafter's "pos_max < N-1" completeness warning compares
 // against the target's last position instead of the token count. Targets without M-RoPE already mirror the image rows
 // and never were muted.
 
