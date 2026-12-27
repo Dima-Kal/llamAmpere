@@ -14,6 +14,7 @@
 #include "pf-wave1-cache.cuh"
 #include "mmq-act-share.cuh"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -325,15 +326,64 @@ static bool ggml_cuda_mmq_J_valid(
     return true;
 }
 
+// Launches with the narrow tiles below, for the parity test (tests/test-cuda-mmq-id-tile.cpp).
+uint64_t ggml_cuda_mmq_id_tile_fast_launches();
+static std::atomic<uint64_t> g_mmq_id_tile_fast_launches{0};
+uint64_t ggml_cuda_mmq_id_tile_fast_launches() {
+    return g_mmq_id_tile_fast_launches.load(std::memory_order_relaxed);
+}
+
+// Sparse routing on SM86: a tile holds the columns of one expert, so with 40 or fewer columns per expert on average a
+// 128 column tile is mostly empty, but all of its columns are computed. 40 columns had the lowest total over the routed
+// types of a 512 expert model (-19 to -26% against 128, also better than 32, 48, 64, 80 and 96).
+// Batches of 64 to 511 tokens average only 1 to 10 columns per expert and use tiles of 16 columns. That width is an
+// estimate from the 512 token sweep, where 32 was already better than 40; GGML_CUDA_MMQ_ID_TILE_SHORT=N sets another one
+// (a multiple of 8; a width that a type does not have becomes the next larger one), 0 keeps the stock width there.
+// Only with enough tiles that launch_mul_mat_q runs one CUDA block per tile at any width (90% efficiency rule, there is
+// at least one tile per expert at any token count): no K range is split then, and the sums are bit-identical. Only
+// shapes are used, so a captured CUDA graph stays valid.
+// Toggle: GGML_CUDA_MMQ_ID_TILE_FAST (default ON; =0 keeps the stock width for both). Read at every dispatch for the test.
+static constexpr int64_t MMQ_ID_TILE_FAST_COLS  = 40;
+static constexpr int64_t MMQ_ID_TILE_SHORT_COLS = 16;
+
+// The tile width to use instead of the stock one, 0 = stock.
+static int64_t ggml_cuda_mmq_id_tile_fast(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    const int64_t n_tokens = src1->ne[2];
+    if (cc != 860 || n_tokens < 64 || n_tokens*ids->ne[0] > MMQ_ID_TILE_FAST_COLS*src0->ne[2]) {
+        return 0;
+    }
+    if (src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_NVFP4) {
+        return 0; // own kernels and grids, not measured
+    }
+    const int64_t n_tiles_min = src0->ne[2]*(src0->ne[1]/128); // at least one tile per expert, up to 128 rows each
+    if (n_tiles_min < 10*ggml_cuda_info().devices[ggml_cuda_get_device()].nsm) {
+        return 0;
+    }
+    const char * e = getenv("GGML_CUDA_MMQ_ID_TILE_FAST");
+    if (e != nullptr && e[0] != '\0' && atoi(e) == 0) {
+        return 0;
+    }
+    if (n_tokens >= 512) {
+        return MMQ_ID_TILE_FAST_COLS;
+    }
+    const char * s = getenv("GGML_CUDA_MMQ_ID_TILE_SHORT");
+    return s != nullptr && s[0] != '\0' ? std::min(std::max(atoi(s), 0), 128) : MMQ_ID_TILE_SHORT_COLS;
+}
+
 // The column count ggml_cuda_mul_mat_q optimizes J_best against: ne11 dense; with ids ne12 (v0.6.3), or the average
 // tokens per expert on RDNA3/RDNA4 and with GGML_CUDA_MMQ_ID_JAVG=1 (upstream averages everywhere). J_best sets the
-// tile width and with it the stream-k partition, so the NVIDIA default stays v0.6.3's.
+// tile width and with it the stream-k partition, so the NVIDIA default stays v0.6.3's, except where
+// ggml_cuda_mmq_id_tile_fast applies.
 static int64_t ggml_cuda_mmq_ncols_opt(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
     if (!ids) {
         return src1->ne[1];
     }
     static const bool javg = [] { const char * e = getenv("GGML_CUDA_MMQ_ID_JAVG"); return e && atoi(e) > 0; }();
     if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) || javg)) {
+        if (const int64_t ncols = ggml_cuda_mmq_id_tile_fast(src0, src1, ids, cc); ncols > 0) {
+            g_mmq_id_tile_fast_launches.fetch_add(1, std::memory_order_relaxed);
+            return ncols;
+        }
         return src1->ne[2];
     }
     const int64_t n_expert_used = ids->ne[0];

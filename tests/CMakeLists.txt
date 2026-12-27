@@ -1791,4 +1791,8 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     llama_build_and_test(test-cuda-smqa-prefill.cpp LABEL cuda LINK ggml ggml-cuda)
     target_include_directories(test-cuda-smqa-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     set_tests_properties(test-cuda-smqa-prefill PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Exact parity of the narrow tile width of routed experts (GGML_CUDA_MMQ_ID_TILE_FAST)
+    llama_build_and_test(test-cuda-mmq-id-tile.cpp LABEL cuda LINK ggml ggml-cuda)
+    set_tests_properties(test-cuda-mmq-id-tile PROPERTIES SKIP_RETURN_CODE 77)
 endif()
