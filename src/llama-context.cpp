@@ -6567,6 +6567,15 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                                (int) (borrow_experts && compute_peer != nullptr && compute_peer->sched));
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
+            if (!gf && !model.no_alloc() && vram_reclaim_held()) {
+                synchronize();
+                const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
+                if (freed > 0) {
+                    LLAMA_LOG_WARN("%s: reclaimed %.1f MiB from external VRAM holder after failed pp reserve; retrying\n",
+                            __func__, freed / 1048576.0);
+                    gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                }
+            }
             if (!gf) {
                 moe_boot_reserve_failed(n_tokens, n_seqs, n_outputs_pp, mctx.get(), preserve_cache);
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -6659,18 +6668,29 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
-        ggml_cgraph * gf = nullptr;
-        switch (model.arch) {
-            case LLM_ARCH_KIMI_LINEAR:
-            case LLM_ARCH_MINIMAX_01:
-                // [TAG_RESERVE_DIAG_DECAY]
-                // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
-                // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
-                break;
-            default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+        auto try_pp_reserve = [&]() {
+            switch (model.arch) {
+                case LLM_ARCH_KIMI_LINEAR:
+                case LLM_ARCH_MINIMAX_01:
+                    // [TAG_RESERVE_DIAG_DECAY]
+                    // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
+                    // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
+                    return graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                default:
+                    return graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+            }
         };
+        ggml_cgraph * gf = try_pp_reserve();
+
+        if (!gf && !model.no_alloc() && vram_reclaim_held()) {
+            synchronize();
+            const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
+            if (freed > 0) {
+                LLAMA_LOG_WARN("%s: reclaimed %.1f MiB from external VRAM holder after failed pp reserve; retrying\n",
+                        __func__, freed / 1048576.0);
+                gf = try_pp_reserve();
+            }
+        }
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
@@ -20049,6 +20069,37 @@ void llama_context::b1_cache_resume() {
             b1_ctx_moe_was_held = true;
             LLAMA_LOG_INFO("%s: [NANO-B1] context MoE cache stays suspended for the next pass of this prompt\n", __func__);
             return;
+        }
+        if (moe_cache && (moe_cache->suspended() || (b1_ctx_moe_resume_pending && b1_ctx_moe_orig_size > moe_cache->size())) &&
+                vram_reclaim_held()) {
+            ggml_backend_dev_t dev = elastic_kv ? elastic_kv->elastic_device()
+                : elastic_idx_kv ? elastic_idx_kv->elastic_idx_device() : nullptr;
+            if (!dev) {
+                for (ggml_backend_t be : backend_ptrs) {
+                    if (be == backend_tsplit_sampler) { continue; }
+                    auto d = ggml_backend_get_device(be);
+                    if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        dev = d;
+                        break;
+                    }
+                }
+            }
+            const size_t fit_keep = cparams.fit_margin_free_mib > 0 ? (((size_t) cparams.fit_margin_free_mib + 128u) << 20) : 0;
+            const size_t keep = std::max({llama_vram_ledger::keep_margin_bytes() + (size_t(64) << 20), fit_keep, size_t(256) << 20});
+            const size_t want_sz = std::max(moe_cache->size(), b1_ctx_moe_orig_size);
+            const size_t held_bytes = moe_cache->suspended() ? moe_cache->kept_bytes() : moe_cache->size();
+            const size_t need = (want_sz > held_bytes ? want_sz - held_bytes : 0) + keep;
+            const size_t free_before = dev ? llama_vram_ledger::dev_free(dev) : 0;
+            if (!dev || free_before < need) {
+                synchronize();
+                const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
+                if (freed > 0) {
+                    LLAMA_LOG_INFO("%s: [NANO-B1] reclaimed %.1f MiB from external VRAM holder before MoE cache resume "
+                            "(need %.1f MiB, free %.1f -> %.1f MiB)\n",
+                            __func__, freed / 1048576.0, need / 1048576.0,
+                            free_before / 1048576.0, dev ? llama_vram_ledger::dev_free(dev) / 1048576.0 : 0.0);
+                }
+            }
         }
         if (b1_ctx_moe_was_held && moe_cache && moe_cache->suspended() && moe_cache->kvtail_armed()) {
             // retire the tail slots that no longer fit (bookkeeping only, the resume uploads what stays)
