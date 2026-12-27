@@ -5,6 +5,7 @@
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
+#include "mmvq-iqrows.cuh"
 #include "mmvq-q8dense.cuh"
 #include "convrot.cuh"
 #include "quantize.cuh"
@@ -3529,6 +3530,22 @@ static void mul_mat_vec_q_switch_type(
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride, cudaStream_t stream, bool allow_small_k = true) {
+    // [IQROWS] single-column IQ products take the row kernel (bit-identical)
+    const bool iqrows_plain = !ids && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1;
+    const bool iqrows_fused = fusion.gate || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up;
+    if (ncols_dst == 1 && nrows_x > 1 && nsamples_x == 1 && nsamples_dst == 1 && (ids || iqrows_plain) && !iqrows_fused &&
+            ggml_cuda_iqrows_try(type_x, vx, vy, ids, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x,
+                nchannels_y, stride_channel_y, nchannels_dst, stride_channel_dst,
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc, stream)) {
+        return;
+    }
+    // the same for 2 to 8 columns; GGML_CUDA_QC4_NW1 asks for another summation order of dense products
+    if (ncols_dst > 1 && nrows_x > 1 && nsamples_x == 1 && nsamples_dst == 1 && (ids || (iqrows_plain && !ggml_cuda_qc4_nw1())) && !iqrows_fused &&
+            ggml_cuda_iqrows_multi_try(type_x, vx, vy, ids, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, nchannels_y, stride_channel_y, nchannels_dst, stride_channel_dst, ids_stride,
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc, stream)) {
+        return;
+    }
     switch (type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>

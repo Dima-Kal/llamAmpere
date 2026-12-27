@@ -74,6 +74,7 @@
 #include "ggml-cuda/mmv-cr.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmvq-iqrows.cuh"
 #include "ggml-defaults.h"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
 #include "ggml-cuda/kqtc-fast.cuh"
@@ -29569,6 +29570,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "dspine_fuse") == 0) {
         return ggml_cuda_dspine_fuse_count;
+    }
+    if (strcmp(name, "iq_rows_multi") == 0) {
+        return ggml_cuda_iqrows_multi_launches();
+    }
+    if (strcmp(name, "iq_rows_v2") == 0) {
+        return ggml_cuda_iqrows_v2_launches();
     }
     if (strcmp(name, "mmq_few") == 0) {
         return ggml_cuda_mmq_few_count.load(std::memory_order_relaxed);
