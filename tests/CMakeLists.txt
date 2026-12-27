@@ -1680,4 +1680,9 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
     target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
+
+    # Bit-exact parity of the indexer kernels for one token (GGML_CUDA_NANO_QSA_T1) and for 2 to 4 tokens (GGML_CUDA_NANO_QSA_MULTI)
+    llama_build_and_test(test-cuda-nano-qsa-t1.cpp LABEL cuda LINK ggml ggml-cuda)
+    target_include_directories(test-cuda-nano-qsa-t1 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_tests_properties(test-cuda-nano-qsa-t1 PROPERTIES SKIP_RETURN_CODE 77)
 endif()

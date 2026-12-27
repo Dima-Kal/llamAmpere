@@ -9,6 +9,11 @@
 // Controlled by GGML_CUDA_NANO_QSA_IMMA (default OFF; flag-off byte-identical to stock qsa_decode_q8_dp4a_kernel).
 // Computes exact block-32 INT8 dot products matching qsa_prefill_q8_tc_kernel; vs stock DP4A decode, measured
 // healthy-case error on RTX 3090 is max_abs <= 0.00000381 (3.81e-6), NMSE ~7e-15 (ULP distance is unbounded near ReLU zero).
+//
+// GGML_CUDA_NANO_QSA_T1 (default ON, needs GGML_CUDA_NANO_QSA_IMMA): one-token batches with a dense mask take
+// k_nano_qsa_decode_t1, which gives bit-identical scores in half the time.
+// GGML_CUDA_NANO_QSA_MULTI (default ON, needs GGML_CUDA_NANO_QSA_IMMA): the same for batches of 2 to 4 tokens, each key
+// is read once for all of them.
 
 bool ggml_cuda_nano_qsa_decode_imma_try(
         ggml_backend_cuda_context & ctx,
@@ -20,3 +25,8 @@ bool ggml_cuda_nano_qsa_decode_imma_try(
         bool                        rows_skip_dead,
         bool                        rotate,
         bool                        single_pass);
+
+// Launches of k_nano_qsa_decode_t1 so far, not counting CUDA graph replays (for tests).
+uint64_t ggml_cuda_nano_qsa_t1_launches();
+// The same for the kernel of 2 to 4 tokens.
+uint64_t ggml_cuda_nano_qsa_multi_launches();
