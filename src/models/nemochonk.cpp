@@ -1395,6 +1395,19 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
+    // the control vector edits the residual after the FFN, so it runs in the graph that writes the FFN update
+    auto layer_end = [&](int il) {
+        if (cvec && cvec->tensor_for(il) != nullptr) {
+            // streams is [n_stream, n_embd * n_tokens]; project each stream along n_embd then restore layout
+            auto * s_in   = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+            auto * s3     = ggml_reshape_3d(ctx0, s_in, n_stream, n_embd, n_tokens);
+            auto * s_embd = ggml_cont(ctx0, ggml_permute(ctx0, s3, 1, 0, 2, 3));
+            s_embd        = build_cvec(s_embd, il);
+            auto * s_back = ggml_cont(ctx0, ggml_permute(ctx0, s_embd, 1, 0, 2, 3));
+            streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
+        }
+        cb(streams, "l_out", il);
+    };
 
     if (b1_no_mem) {
         const auto & l = model.layers[b1_l0];
@@ -1406,6 +1419,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         }
         auto * cur = build_latent_moe(read(l.hc_ffn_read, l.ffn_norm, b1_l0), params.b1_ffn->input, b1_l0);
         write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+        layer_end(b1_l0);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, streams, b1_carry));
         return;
     }
@@ -1610,16 +1624,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
-        if (cvec && cvec->tensor_for(il) != nullptr) {
-            // streams is [n_stream, n_embd * n_tokens]; project each stream along n_embd then restore layout
-            auto * s_in   = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
-            auto * s3     = ggml_reshape_3d(ctx0, s_in, n_stream, n_embd, n_tokens);
-            auto * s_embd = ggml_cont(ctx0, ggml_permute(ctx0, s3, 1, 0, 2, 3));
-            s_embd        = build_cvec(s_embd, il);
-            auto * s_back = ggml_cont(ctx0, ggml_permute(ctx0, s_embd, 1, 0, 2, 3));
-            streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
+        // [B1] phase 6 ends after attention: phase 7 writes the FFN update and ends the layer
+        if (b1_phase != 6) {
+            layer_end(il);
         }
-        cb(streams, "l_out", il);
     }
     if (!b1_last) {
         // [B1] hand the wide residual streams to the next layer range; this graph has no outputs

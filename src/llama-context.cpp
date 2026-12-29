@@ -19278,8 +19278,12 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     bool sparse = nano_b1 && (int64_t) n_tokens_all <= llama_b1::sparse_max_tokens() && b1->sparse_supported() &&
             // compute scratch in unused KV cells or lent slots is planned for one graph per layer
             b1_ctx_env("LLAMA_B1_KV_SCRATCH", 0) == 0 && b1_ctx_env("LLAMA_B1_LEND_SCRATCH", 0) == 0;
-    for (int il = 0; sparse && il < (int) model.hparams.n_layer(); ++il) {
-        sparse = !cvec || cvec->tensor_for(il) == nullptr; // a control vector edits the residual after the FFN
+    // a control vector edits the residual after the FFN: the expert graph applies it (nemochonk, the only sparse arch).
+    // LLAMA_B1_SPARSE_CVEC=0 or LLAMA_DEFAULTS=legacy: such calls copy whole layers
+    if (sparse && b1_ctx_env("LLAMA_B1_SPARSE_CVEC", !ggml_defaults_legacy()) == 0) {
+        for (int il = 0; sparse && il < (int) model.hparams.n_layer(); ++il) {
+            sparse = !cvec || cvec->tensor_for(il) == nullptr;
+        }
     }
     b1->set_sparse(sparse);
     if (nano_b1) {

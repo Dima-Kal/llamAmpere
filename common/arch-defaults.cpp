@@ -222,6 +222,7 @@ R"ARCHJSON(
         {"env": "LLAMA_B1_CARRY_FULL",            "off": "0", "legacy_off": true, "why": "Nano partial MoE cache suspend budgets every residual carry of the B1 call (up to 16), so the call stays one pass (=0 or LLAMA_DEFAULTS=legacy: at most 4)"},
         {"env": "LLAMA_B1_KEPT_D2D",              "off": "0", "legacy_off": true, "why": "Nano B1 prefill copies the experts that stay in the MoE cache on the card, not over PCIe (=0 or LLAMA_DEFAULTS=legacy: streams all)"},
         {"env": "LLAMA_B1_SPARSE_MAX_TOKENS",     "off": "0", "legacy_off": true, "why": "Nano B1 prefill calls of <= 1024 tokens run each layer's router first and copy only the routed experts, with one expert slot (=N sets the limit, =0 or LLAMA_DEFAULTS=legacy: copies whole layers)"},
+        {"env": "LLAMA_B1_SPARSE_CVEC",           "off": "0", "legacy_off": true, "why": "Nano B1 sparse prefill also runs with a control vector (--decensor) (=0 or LLAMA_DEFAULTS=legacy: copies whole layers)"},
         {"env": "LLAMA_B1_CKPT_GRID",             "off": "0", "legacy_off": true, "why": "in-call seal-grid checkpoints for text prompts with --mmproj loaded and for calls that start off the grid (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
