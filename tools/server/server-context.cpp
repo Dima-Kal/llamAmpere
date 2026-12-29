@@ -9914,6 +9914,20 @@ private:
         return on && ckpt_in_pass_enabled();
     }
 
+    // [CKMEDIA] LLAMA_CKPT_AFTER_MEDIA (default ON; =0 or LLAMA_DEFAULTS=legacy disables): a checkpoint right after an
+    // image, for models without a position gap (positions == token indices). A hybrid model cannot cut back there, so
+    // without it a changed tail behind an image reads the image again.
+    static bool ckpt_after_media_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_AFTER_MEDIA");
+            if (e != nullptr && *e != '\0') {
+                return atoi(e) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
+        return on;
+    }
+
     // [#197] prompt-checkpoint boundary at or below n: on the seal grid (n_ubatch) as well as a group boundary, so cold
     // and restored prefills break into the same ubatches (n when SJ-KVaRN is off)
     llama_pos sj_kvarn_ckpt_floor(llama_pos n) const {
@@ -14607,15 +14621,23 @@ private:
                         do_checkpoint = false;
                     }
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // do not checkpoint after mtmd chunks, except [CKMEDIA] when the memory ends exactly at the image end
+                    const bool media_end = has_mtmd && ckpt_possible && ckpt_after_media_on() &&
+                            llama_model_rope_type(llama_get_model(ctx_tgt)) == LLAMA_ROPE_TYPE_NONE &&
+                            pos_min >= 0 && pos_max + 1 == n_tokens_start && !ckpt_msg_has_existing(n_tokens_start);
+                    do_checkpoint = has_mtmd ? media_end : do_checkpoint;
 
                     bool ckpt_exact = true;
                     bool ckpt_force_sj_exact = false;
                     const char * ckpt_msg_reason = nullptr;
                     bool ckpt_msg_pinned = false;
                     bool ckpt_msg_branch = false;
-                    if (ckpt_msg) {
+                    if (media_end) {
+                        // [CKMEDIA] not a message or grid spot: saved with the open SJ-KVaRN rows, neither pinned nor
+                        // kept like a message start
+                        ckpt_msg_reason     = "media";
+                        ckpt_force_sj_exact = sj_align;
+                    } else if (ckpt_msg) {
                         if (do_checkpoint && ckpt_plan) {
                             // [CKPLAN] a target inside this batch is taken at its start (the batch was ended at the
                             // ubatch boundary before any later target; when in-call checkpoints are active, only the
