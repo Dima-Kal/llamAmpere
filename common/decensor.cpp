@@ -164,7 +164,10 @@ struct CaptureState {
     std::vector<float>   mid_acts;       // [n_layer, n_embd] (middle token when capture_mid)
     std::vector<int32_t> multi_pos;      // explicit token indices to sample (when non-empty, prose calibration)
     std::vector<float>   multi_acts;     // [n_layer, multi_pos.size(), n_embd]
-    std::vector<uint8_t> seen;           // [n_layer]
+    // one prompt can run as several ubatches, each with its own l_out: count per layer, because a layer-major
+    // prefill runs all ubatches of one layer before the next layer
+    std::vector<int32_t> n_done;         // [n_layer] prompt tokens captured so far
+    std::vector<uint8_t> layout;         // [n_layer] CaptureLayout, chosen on the layer's first chunk
     std::vector<int32_t> visit_order;    // execution order of il captured on prompt 0
     std::vector<float>   scratch_hc;     // temporary [hc * n_embd] buffer for 3D multi-stream tensors
 };
@@ -228,16 +231,19 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
         return false;
     }
 
-    int il = -1;
+    const char * num = nullptr;
     if (std::strncmp(name, "l_last-", 7) == 0) {
-        il = std::atoi(name + 7);
+        num = name + 7;
     } else if (std::strncmp(name, "l_out-", 6) == 0) {
-        il = std::atoi(name + 6);
+        num = name + 6;
     } else {
         return false;
     }
 
-    if (il < 0 || il >= st->n_layer) {
+    // the whole name: a derived tensor ("l_out-5 (copy)") would count the same tokens twice
+    char * num_end = nullptr;
+    const long il = std::strtol(num, &num_end, 10);
+    if (num_end == num || *num_end != '\0' || il < 0 || il >= st->n_layer) {
         return false;
     }
     if (ask) {
@@ -246,47 +252,73 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
     if (t->type != GGML_TYPE_F32) {
         return true;
     }
-    const bool is_stream_first =
-            (t->ne[0] > 1 && t->ne[0] <= 16 &&
-             t->ne[1] == (int64_t) st->n_embd * (int64_t) st->cur_n_tokens &&
-             t->ne[2] == 1);
-    if (!is_stream_first && t->ne[0] != st->n_embd) {
+    const int64_t n_total = st->cur_n_tokens;
+    const int64_t done    = st->n_done[il];
+    if (done >= n_total) {
         return true;
     }
-    if (st->seen[il]) {
-        return true;
+    if (done == 0) {
+        // later chunks reuse this: a one-token chunk of a 3D tensor looks like a 2D one
+        const bool stream_first = t->ne[0] > 1 && t->ne[0] <= 16 && t->ne[0] != st->n_embd &&
+                t->ne[1] % st->n_embd == 0 && t->ne[2] == 1;
+        const bool hc_3d = !stream_first && t->ne[1] > 1 && t->ne[1] <= 16 && (t->ne[2] > 1 || t->ne[2] == n_total);
+        st->layout[il] = stream_first ? CAPTURE_2D_STREAM_FIRST : (hc_3d ? CAPTURE_3D_HC : CAPTURE_2D);
     }
+    const CaptureLayout layout = (CaptureLayout) st->layout[il];
 
-    const bool is_3d_hc = !is_stream_first && (t->ne[2] == st->cur_n_tokens && t->ne[1] > 1 && t->ne[1] <= 16);
-    const CaptureLayout layout = is_stream_first ? CAPTURE_2D_STREAM_FIRST
-                               : (is_3d_hc       ? CAPTURE_3D_HC : CAPTURE_2D);
-    const int64_t n_tok = is_stream_first ? st->cur_n_tokens : (is_3d_hc ? t->ne[2] : t->ne[1]);
+    int64_t n_tok = 0; // prompt tokens in this chunk
+    if (layout == CAPTURE_2D_STREAM_FIRST) {
+        n_tok = t->ne[1] % st->n_embd == 0 ? t->ne[1] / st->n_embd : 0;
+    } else if (t->ne[0] == st->n_embd) {
+        n_tok = layout == CAPTURE_3D_HC ? t->ne[2] : t->ne[1];
+    }
     if (n_tok <= 0) {
         return true;
     }
 
+    // the last row of the newest chunk: the last token once the layer is complete
+    capture_token_vec(t, n_tok - 1, layout, st->n_embd, st->scratch_hc, st->cur_acts.data() + (size_t) il * (size_t) st->n_embd);
+
+    const auto capture_at = [&](int64_t pos, float * dst) {
+        if (pos >= done && pos < done + n_tok) {
+            capture_token_vec(t, pos - done, layout, st->n_embd, st->scratch_hc, dst);
+        }
+    };
     if (!st->multi_pos.empty()) {
         const size_t n_samp = st->multi_pos.size();
         float * layer_base = st->multi_acts.data() + (size_t) il * n_samp * (size_t) st->n_embd;
         for (size_t si = 0; si < n_samp; ++si) {
-            const int64_t pos = std::max<int64_t>(0, std::min<int64_t>(n_tok - 1, (int64_t) st->multi_pos[si]));
-            capture_token_vec(t, pos, layout, st->n_embd, st->scratch_hc, layer_base + si * (size_t) st->n_embd);
+            const int64_t pos = std::max<int64_t>(0, std::min<int64_t>(n_total - 1, (int64_t) st->multi_pos[si]));
+            capture_at(pos, layer_base + si * (size_t) st->n_embd);
         }
-    } else {
-        float * dst = st->cur_acts.data() + (size_t) il * (size_t) st->n_embd;
-        capture_token_vec(t, n_tok - 1, layout, st->n_embd, st->scratch_hc, dst);
-        if (st->capture_mid) {
-            float * mid_dst = st->mid_acts.data() + (size_t) il * (size_t) st->n_embd;
-            const int64_t mid_pos = n_tok / 2;
-            capture_token_vec(t, mid_pos, layout, st->n_embd, st->scratch_hc, mid_dst);
-        }
+    } else if (st->capture_mid) {
+        capture_at(n_total / 2, st->mid_acts.data() + (size_t) il * (size_t) st->n_embd);
     }
 
-    st->seen[il] = 1;
-    if (st->record_order) {
-        st->visit_order.push_back(il);
+    if (done == 0 && st->record_order) {
+        st->visit_order.push_back((int32_t) il);
     }
+    st->n_done[il] = (int32_t) (done + n_tok);
     return true;
+}
+
+// after a decode: a layer whose l_out holds only the token with logits (the last layer of many architectures) never
+// reaches the prompt length, so every sample of it is that token
+static void capture_finish(CaptureState & st) {
+    for (int32_t il = 0; il < st.n_layer; ++il) {
+        if (st.n_done[il] <= 0 || st.n_done[il] >= st.cur_n_tokens) {
+            continue;
+        }
+        const float * last = st.cur_acts.data() + (size_t) il * (size_t) st.n_embd;
+        if (!st.multi_pos.empty()) {
+            const size_t n_samp = st.multi_pos.size();
+            for (size_t si = 0; si < n_samp; ++si) {
+                std::copy_n(last, st.n_embd, st.multi_acts.data() + ((size_t) il * n_samp + si) * (size_t) st.n_embd);
+            }
+        } else if (st.capture_mid) {
+            std::copy_n(last, st.n_embd, st.mid_acts.data() + (size_t) il * (size_t) st.n_embd);
+        }
+    }
 }
 
 static std::string detect_think_close_suffix(const std::string & off_prompt) {
@@ -1087,7 +1119,8 @@ bool common_decensor_apply(
     cap.n_embd  = n_embd;
     cap.cur_acts.assign(layer_embd, 0.0f);
     cap.mid_acts.assign(layer_embd, 0.0f);
-    cap.seen.assign((size_t) n_layer, 0);
+    cap.n_done.assign((size_t) n_layer, 0);
+    cap.layout.assign((size_t) n_layer, CAPTURE_2D);
 
     decensor_eval_cb_guard cb_guard { ctx, dparams.restore_cb_eval, dparams.restore_cb_eval_user_data };
     llama_set_eval_callback(ctx, decensor_eval_cb, &cap);
@@ -1107,7 +1140,7 @@ bool common_decensor_apply(
 
         llama_memory_clear(llama_get_memory(ctx), true);
         std::fill(cap.cur_acts.begin(), cap.cur_acts.end(), 0.0f);
-        std::fill(cap.seen.begin(), cap.seen.end(), 0);
+        std::fill(cap.n_done.begin(), cap.n_done.end(), 0);
         cap.multi_pos.clear();
         cap.cur_n_tokens = (int32_t) toks.size();
         cap.record_order = first_prompt;
@@ -1118,6 +1151,7 @@ bool common_decensor_apply(
             LOG_ERR("decensor: llama_decode failed during extraction\n");
             return false;
         }
+        capture_finish(cap);
         return true;
     };
 
@@ -1202,7 +1236,7 @@ bool common_decensor_apply(
             cap.multi_pos[si] = 1 + (int32_t) (((int64_t) si * (int64_t) (nt - 2)) / std::max<int32_t>(1, ns - 1));
         }
         cap.multi_acts.assign((size_t) n_layer * (size_t) ns * (size_t) n_embd, 0.0f);
-        std::fill(cap.seen.begin(), cap.seen.end(), 0);
+        std::fill(cap.n_done.begin(), cap.n_done.end(), 0);
         cap.cur_n_tokens = nt;
         cap.record_order = false;
         cap.capture_mid  = false;
@@ -1214,6 +1248,7 @@ bool common_decensor_apply(
             ok = false;
             break;
         }
+        capture_finish(cap);
         for (int32_t si = 0; si < ns; ++si) {
             if (harmless_slot >= total_harmless) {
                 break;
