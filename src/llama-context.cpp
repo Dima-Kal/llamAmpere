@@ -19316,6 +19316,42 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         nano_est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
             ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
+        size_t free_vram = 0, total_vram = 0;
+        const auto read_free_vram = [&]() {
+            for (ggml_backend_t be : backend_ptrs) {
+                if (be == backend_tsplit_sampler) { continue; }
+                auto dev = ggml_backend_get_device(be);
+                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+                    break;
+                }
+            }
+        };
+        read_free_vram();
+        const size_t slots = (sparse ? 1 : 2) * b1->slot_bytes_total();
+        const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
+        const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
+        // [B1] the group size begin() aims for; a smaller budget splits a long call into several expert streams
+        const bool carry_full = b1_ctx_env("LLAMA_B1_CARRY_FULL", !ggml_defaults_legacy()) != 0;
+        const size_t n_carry_vram = carry_full
+                ? std::max<size_t>(2u, llama_b1::cap_pass_group(sizes.size(), max_ub_tok, b1->small_card))
+                : std::clamp<size_t>(sizes.size(), 2u, 4u);
+        const size_t carry_need = n_carry_vram * carry_ub;
+        const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
+        const size_t safety = (size_t) 512 << 20;
+        const size_t total_need = slots + carry_need + nano_est_dsa_bytes + keep_free + safety;
+        // [B1] a vision projector left on the card goes before the MoE cache does (the next image loads it again).
+        // LLAMA_B1_EVICT_VISION=0 or LLAMA_DEFAULTS=legacy: it stays
+        if (total_need > free_vram && vram_reclaim_held() &&
+                b1_ctx_env("LLAMA_B1_EVICT_VISION", !ggml_defaults_legacy()) != 0) {
+            synchronize();
+            const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
+            if (freed > 0) {
+                LLAMA_LOG_WARN("%s: [NANO-B1] image projector evicted for layer-major prefill (need %zu MiB, free %zu MiB, "
+                        "%zu MiB freed)\n", __func__, total_need >> 20, free_vram >> 20, freed >> 20);
+                read_free_vram();
+            }
+        }
         if (moe_cache && !moe_cache->suspended()) {
             // When KV-to-MoE lending is armed, preserve the current post-reclaim live size so B1 resume
             // never attempts to resize back to a stale pre-reclaim size that KV pages now occupy.
@@ -19326,27 +19362,6 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     b1_ctx_env("LLAMA_NANO_B1_PARTIAL_SUSPEND", 1) != 0;
             bool did_partial = false;
             if (partial_on && moe_cache->elastic_capable()) {
-                size_t free_vram = 0, total_vram = 0;
-                for (ggml_backend_t be : backend_ptrs) {
-                    if (be == backend_tsplit_sampler) { continue; }
-                    auto dev = ggml_backend_get_device(be);
-                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
-                        break;
-                    }
-                }
-                const size_t slots = (sparse ? 1 : 2) * b1->slot_bytes_total();
-                const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
-                const size_t carry_ub = max_ub_tok * (size_t) model.hparams.n_embd * (size_t) n_hc * sizeof(float);
-                // [B1] the group size begin() aims for; a smaller budget splits a long call into several expert streams
-                const bool carry_full = b1_ctx_env("LLAMA_B1_CARRY_FULL", !ggml_defaults_legacy()) != 0;
-                const size_t n_carry_vram = carry_full
-                        ? std::max<size_t>(2u, llama_b1::cap_pass_group(sizes.size(), max_ub_tok, b1->small_card))
-                        : std::clamp<size_t>(sizes.size(), 2u, 4u);
-                const size_t carry_need = n_carry_vram * carry_ub;
-                const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
-                const size_t safety = (size_t) 512 << 20;
-                const size_t total_need = slots + carry_need + nano_est_dsa_bytes + keep_free + safety;
                 const size_t need_from_cache = total_need > free_vram ? (total_need - free_vram) : 0;
                 const size_t cur_sz = moe_cache->size();
                 if (cur_sz > need_from_cache + ((size_t) 1024 << 20)) {
