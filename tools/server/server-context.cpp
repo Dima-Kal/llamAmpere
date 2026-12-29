@@ -9928,6 +9928,20 @@ private:
         return on;
     }
 
+    // [CKMEDIA] LLAMA_CKPT_MEDIA_IN_CALL (default ON; =0 or LLAMA_DEFAULTS=legacy disables): an image earlier in the
+    // prompt does not turn in-call checkpoints off on models without a position gap (positions == token indices).
+    // Without it every seal-grid spot of a later turn ends the batch there and streams the experts again.
+    static bool ckpt_media_in_call_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_MEDIA_IN_CALL");
+            if (e != nullptr && *e != '\0') {
+                return atoi(e) != 0;
+            }
+            return !ggml_defaults_legacy();
+        }();
+        return on;
+    }
+
     // [#197] prompt-checkpoint boundary at or below n: on the seal grid (n_ubatch) as well as a group boundary, so cold
     // and restored prefills break into the same ubatches (n when SJ-KVaRN is off)
     llama_pos sj_kvarn_ckpt_floor(llama_pos n) const {
@@ -13844,7 +13858,17 @@ private:
                                  !ggml_defaults_legacy() && nano_win_in_call_env)));
                     // has_mtmd only says that a projector is loaded; without media chunks positions are token indices.
                     // While any slot has its drafter muted for media, the drafter cannot catch up to an in-call spot.
-                    const bool ckpt_media = !ckpt_grid_enabled() ? input_tokens.has_mtmd : input_tokens.has_media() ||
+                    // [CKMEDIA] images that are all behind this call do not count: no position gap, and the batch end that
+                    // ckpt_in_call reads from n_task is not an image start
+                    bool media_blocks = input_tokens.has_media();
+                    if (media_blocks && ckpt_media_in_call_on() &&
+                            llama_model_rope_type(llama_get_model(ctx_tgt)) == LLAMA_ROPE_TYPE_NONE) {
+                        media_blocks = false;
+                        for (size_t i = ckpt_call0; i < input_tokens.size() && !media_blocks; ++i) {
+                            media_blocks = input_tokens[i] == LLAMA_TOKEN_NULL;
+                        }
+                    }
+                    const bool ckpt_media = !ckpt_grid_enabled() ? input_tokens.has_mtmd : media_blocks ||
                             std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.spec_media; });
                     if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !ckpt_media &&
                             alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
