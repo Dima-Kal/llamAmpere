@@ -3632,6 +3632,12 @@ struct mtmd_model_loader {
             // read the weight from file
             if (!no_alloc) {
                 size_t data_loaded = 0;
+                size_t n_copied = 0;
+                const mtmd_model * src_model = nullptr;
+                if (const mtmd_models * src = model_params.weights_src) {
+                    src_model = model.modality == MTMD_MODALITY_AUDIO     ? src->a.get()
+                              : model.modality == MTMD_MODALITY_GEN_AUDIO ? src->gen_a.get() : src->v.get();
+                }
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
@@ -3643,7 +3649,12 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    const ggml_tensor * from = src_model ? ggml_get_tensor(src_model->ctx_data.get(), t->name) : nullptr;
+                    if (from && from->type == cur->type && ggml_are_same_shape(from, cur) &&
+                            from->buffer && ggml_backend_buffer_is_host(from->buffer)) {
+                        ggml_backend_tensor_set(cur, from->data, 0, num_bytes);
+                        n_copied++;
+                    } else if (ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -3659,6 +3670,9 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
                         }
                     }
+                }
+                if (src_model) {
+                    LOG_INF("%s: copied %zu of %zu tensors from host memory\n", __func__, n_copied, tensors_to_load.size());
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
             }

@@ -4055,7 +4055,14 @@ public:
                 return mctx_gpu;
             }
 
-            mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mmproj_dynamic_params);
+            // the weights of the new GPU projector are copied from the resident host context, not read from the file again.
+            // LLAMA_VISION_FAST_CLONE=0 or LLAMA_DEFAULTS=legacy: reads the file
+            static const bool fast_clone = [] {
+                const char * e = std::getenv("LLAMA_VISION_FAST_CLONE");
+                return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
+            }();
+            mtmd_context * gpu = mtmd_init_from_file_impl(params_base.mmproj.path.c_str(), model_tgt, mmproj_dynamic_params,
+                    false, fast_clone ? mctx : nullptr);
             if (gpu == nullptr) {
                 mmproj_dynamic_fallbacks++;
                 SRV_WRN("[VISDYN] could not load GPU vision projector (need %.1f MiB, free %.1f MiB); returning borrowed VRAM, "

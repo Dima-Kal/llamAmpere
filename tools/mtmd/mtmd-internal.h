@@ -10,10 +10,12 @@
 #define MTMD_INTERNAL_HEADER
 
 // The server requires pinned weights when the memory fit counted them as host memory.
+// weights_src: a context of the same file with its weights in host memory, to copy them from there; it may be null.
 MTMD_API mtmd_context * mtmd_init_from_file_impl(const char * mmproj_fname,
         const llama_model * text_model,
         const mtmd_context_params & ctx_params,
-        bool host_weights_strict);
+        bool host_weights_strict,
+        const mtmd_context * weights_src = nullptr);
 
 // bitmap is null for text parts
 struct mtmd_internal_part {

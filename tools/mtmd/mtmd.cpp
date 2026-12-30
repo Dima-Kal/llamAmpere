@@ -701,7 +701,8 @@ struct mtmd_context {
                    const mtmd_context_params & ctx_params,
                    bool no_alloc = false,
                    bool host_weights_strict = false,
-                   bool no_alloc_bufs = false) :
+                   bool no_alloc_bufs = false,
+                   const mtmd_context * weights_src = nullptr) :
         print_timings   (ctx_params.print_timings),
         n_threads       (ctx_params.n_threads),
         media_marker    (ctx_params.media_marker),
@@ -762,6 +763,7 @@ struct mtmd_context {
                         ggml_backend_dev_name(device));
             }
         }
+        model_params.weights_src = weights_src ? &weights_src->models : nullptr;
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -1473,9 +1475,10 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 mtmd_context * mtmd_init_from_file_impl(const char * mmproj_fname,
         const llama_model * text_model,
         const mtmd_context_params & ctx_params,
-        bool host_weights_strict) {
+        bool host_weights_strict,
+        const mtmd_context * weights_src) {
     try {
-        return new mtmd_context(mmproj_fname, text_model, ctx_params, false, host_weights_strict);
+        return new mtmd_context(mmproj_fname, text_model, ctx_params, false, host_weights_strict, false, weights_src);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;

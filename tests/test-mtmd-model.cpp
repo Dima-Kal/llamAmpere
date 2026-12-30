@@ -6,6 +6,7 @@
 #include "llama-cpp.h"
 #include "mtmd.h"
 #include "mtmd-impl.h"
+#include "mtmd-internal.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <regex>
@@ -3493,7 +3495,7 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
 
 // returns false on error or if an output is not finite
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
-        const backend_config & bc, std::vector<std::vector<float>> & outputs) {
+        const backend_config & bc, std::vector<std::vector<float>> & outputs, const mtmd_context * weights_src = nullptr) {
     mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu       = bc.dev != nullptr;
     params.device        = bc.dev;
@@ -3501,7 +3503,7 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     params.n_threads     = 4;
     params.warmup        = true;
 
-    mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
+    mtmd::context_ptr ctx(mtmd_init_from_file_impl(fname.c_str(), text_model, params, false, weights_src));
     if (!ctx) {
         printf("    %s: failed to load\n", bc.name.c_str());
         return false;
@@ -3525,6 +3527,40 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
         }
     }
     return rc.ok;
+}
+
+// a load with weights_src must take the weights from that context: the matrices in the file are zeroed before it
+// (the loader reads some 1-D tensors from the file itself, so those stay)
+static bool check_weights_src(const std::string & fname, llama_model * text_model, const test_model & tm,
+        const std::vector<std::vector<float>> & out_ref) {
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu       = false;
+    params.print_timings = false;
+    params.warmup        = false;
+    mtmd::context_ptr src(mtmd_init_from_file(fname.c_str(), text_model, params));
+
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ &meta };
+    gguf_context_ptr gguf(gguf_init_from_file(fname.c_str(), gp));
+    {
+        std::fstream file(fname, std::ios::binary | std::ios::in | std::ios::out);
+        for (int64_t i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {
+            const ggml_tensor * t = ggml_get_tensor(meta, gguf_get_tensor_name(gguf.get(), i));
+            if (ggml_n_dims(t) > 1) {
+                const std::vector<char> zeros(ggml_nbytes(t), 0);
+                file.seekp(gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), i));
+                file.write(zeros.data(), zeros.size());
+            }
+        }
+    }
+    ggml_free(meta);
+
+    std::vector<std::vector<float>> out;
+    if (!src || !run_model(fname, text_model, tm, { "CPU", nullptr }, out, src.get()) || out != out_ref) {
+        printf("    CPU: weights_src: outputs differ from the file load\n");
+        return false;
+    }
+    return true;
 }
 
 static void usage(char ** argv) {
@@ -3640,6 +3676,9 @@ int main(int argc, char ** argv) {
                     ok = false;
                 }
             }
+        }
+        if (ok && !out_ref.empty() && !tm.gen) { // generation loaders also read voice matrices from the file
+            ok = check_weights_src(fname, text_model.get(), tm, out_ref);
         }
         std::filesystem::remove(fname);
 

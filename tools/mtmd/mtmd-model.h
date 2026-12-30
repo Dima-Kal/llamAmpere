@@ -1311,6 +1311,8 @@ struct mtmd_model {
     size_t cbx_read_tensor(const char * name, float * out, size_t n_max) const;
 };
 
+struct mtmd_models;
+
 struct mtmd_model_params {
     // custom value provided by user, -1 if not set
     int32_t image_min_tokens = -1;
@@ -1321,6 +1323,7 @@ struct mtmd_model_params {
     bool host_weights_strict = false; // fail the load if pinning fails
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
+    const mtmd_models * weights_src = nullptr; // host-memory load of the same file: copy its weights, do not read them
 };
 
 // the modalities of an mmproj file, a missing one is nullptr

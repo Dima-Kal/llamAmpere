@@ -226,6 +226,7 @@ R"ARCHJSON(
         {"env": "LLAMA_B1_SPARSE_CVEC",           "off": "0", "legacy_off": true, "why": "Nano B1 sparse prefill also runs with a control vector (--decensor) (=0 or LLAMA_DEFAULTS=legacy: copies whole layers)"},
         {"env": "LLAMA_CKPT_AFTER_MEDIA",         "off": "0", "legacy_off": true, "why": "prompt checkpoint right after an image (=0 or LLAMA_DEFAULTS=legacy: none)"},
         {"env": "LLAMA_CKPT_MEDIA_IN_CALL",       "off": "0", "legacy_off": true, "why": "in-call checkpoints stay on behind an earlier image (=0 or LLAMA_DEFAULTS=legacy: the batch ends at each spot)"},
+        {"env": "LLAMA_VISION_FAST_CLONE",        "off": "0", "legacy_off": true, "why": "--mmproj-dynamic copies the GPU projector weights from its host context, not from the file (=0 or LLAMA_DEFAULTS=legacy: reads the file)"},
         {"env": "LLAMA_B1_EVICT_VISION",          "off": "0", "legacy_off": true, "why": "Nano B1 evicts a resident image projector before the MoE cache (=0 or LLAMA_DEFAULTS=legacy: keeps it)"},
         {"env": "LLAMA_B1_CKPT_GRID",             "off": "0", "legacy_off": true, "why": "in-call seal-grid checkpoints for text prompts with --mmproj loaded and for calls that start off the grid (=0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
