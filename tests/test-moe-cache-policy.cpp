@@ -382,6 +382,15 @@ static void test_verify_routes() {
     CHECK(ticks == 3 && promoted == std::vector<int>({ 4, 1, 5 }));
 }
 
+static void test_shrink_kept() {
+    const std::vector<size_t> slot = { 100, 50 };
+    std::vector<int32_t> keep = { 20, 10 }; // 2500 bytes mapped
+    CHECK(llama_moe_cache_shrink_kept(keep, slot, 9999) == 30 && keep == std::vector<int32_t>({ 20, 10 })); // never grows
+    CHECK(llama_moe_cache_shrink_kept(keep, slot, 1250) == 15 && keep == std::vector<int32_t>({ 10, 5 }));
+    CHECK(llama_moe_cache_shrink_kept(keep, slot, 0) == 0 && keep == std::vector<int32_t>({ 0, 0 }));
+    CHECK(llama_moe_cache_shrink_kept(keep, slot, 100) == 0); // nothing kept: nothing to scale
+}
+
 int main() {
     CHECK(llama_moe_cache::test_rejected_resize());
     test_verify_routes();
@@ -393,6 +402,7 @@ int main() {
     test_online_and_sched();
     test_multigpu_budgets();
     test_ssd_skip();
+    test_shrink_kept();
     if (n_fail) {
         fprintf(stderr, "test-moe-cache-policy: %d FAILED\n", n_fail);
         return 1;

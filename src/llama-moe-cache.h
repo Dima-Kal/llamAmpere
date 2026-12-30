@@ -134,6 +134,9 @@ public:
     // mapped with their experts (VMM banks, one device; else a full suspend). Returns the bytes freed. resume() then
     // maps the rest again and uploads only the slots that were dropped; suspend() frees the kept slots too.
     size_t suspend_keep(size_t keep_bytes);
+    // while partial: unmap more kept slots so that about keep_bytes stay (suspend_keep() is a no-op then). Returns the
+    // bytes freed; a full suspend if no slot would stay or the unmap fails.
+    size_t shrink_keep(size_t keep_bytes);
     bool   partial() const;
     // while partial: the slot map of host experts w (expert e is kept iff slots[e] < *n_keep) and its bank; else nullptr
     const int32_t * kept_slots(const ggml_tensor * w, ggml_tensor ** bank, int32_t * n_keep) const;

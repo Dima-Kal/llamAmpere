@@ -19275,6 +19275,18 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     }
     detach_compute_borrower();
     size_t nano_est_dsa_bytes = 0;
+    size_t nano_total_need  = 0; // [B1] VRAM the layer-major plan wants free
+    size_t free_vram = 0, total_vram = 0;
+    const auto read_free_vram = [&]() {
+        for (ggml_backend_t be : backend_ptrs) {
+            if (be == backend_tsplit_sampler) { continue; }
+            auto dev = ggml_backend_get_device(be);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+                break;
+            }
+        }
+    };
     bool sparse = nano_b1 && (int64_t) n_tokens_all <= llama_b1::sparse_max_tokens() && b1->sparse_supported() &&
             // compute scratch in unused KV cells or lent slots is planned for one graph per layer
             b1_ctx_env("LLAMA_B1_KV_SCRATCH", 0) == 0 && b1_ctx_env("LLAMA_B1_LEND_SCRATCH", 0) == 0;
@@ -19316,17 +19328,6 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         nano_est_dsa_bytes = (idx_pf_on && max_ub_tok > 16u && !mrange_mu_blocked)
             ? (max_ub_tok * (size_t(384) << 10) + kv_seq_cells * 256u + (size_t(512) << 20))
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
-        size_t free_vram = 0, total_vram = 0;
-        const auto read_free_vram = [&]() {
-            for (ggml_backend_t be : backend_ptrs) {
-                if (be == backend_tsplit_sampler) { continue; }
-                auto dev = ggml_backend_get_device(be);
-                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    ggml_backend_dev_memory(dev, &free_vram, &total_vram);
-                    break;
-                }
-            }
-        };
         read_free_vram();
         const size_t slots = (sparse ? 1 : 2) * b1->slot_bytes_total();
         const uint32_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1u;
@@ -19340,6 +19341,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         const size_t keep_free = (size_t) std::max<int64_t>(0, llama_b1::default_keep_free_mib(true)) << 20;
         const size_t safety = (size_t) 512 << 20;
         const size_t total_need = slots + carry_need + nano_est_dsa_bytes + keep_free + safety;
+        nano_total_need = total_need;
         // [B1] a vision projector left on the card goes before the MoE cache does (the next image loads it again).
         // LLAMA_B1_EVICT_VISION=0 or LLAMA_DEFAULTS=legacy: it stays
         if (total_need > free_vram && vram_reclaim_held() &&
@@ -19385,6 +19387,22 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
     if (nano_b1) {
         b1->set_extra_keep(0);
+    }
+    // [B1] a held pass reuses the partial loan of an earlier, smaller call. Drop only the kept slots this plan lacks room
+    // for, not all of them. LLAMA_NANO_B1_PARTIAL_SHRINK=0 or LLAMA_DEFAULTS=legacy: full suspend
+    if (!planned && nano_b1 && moe_cache && moe_cache->partial() && b1_ctx_moe_suspended &&
+            b1_ctx_env("LLAMA_NANO_B1_PARTIAL_SHRINK", !ggml_defaults_legacy()) != 0) {
+        read_free_vram();
+        const size_t need = nano_total_need > free_vram ? nano_total_need - free_vram : 0;
+        const size_t kept = moe_cache->kept_bytes();
+        if (need > 0 && kept > need + ((size_t) 1024 << 20)) {
+            const size_t freed = moe_cache->shrink_keep(kept - need);
+            LLAMA_LOG_WARN("%s: [NANO-B1] shrunk the partial MoE cache for a larger B1 call (freed %.1f MiB, kept %.1f MiB)\n",
+                    __func__, freed / 1048576.0, moe_cache->kept_bytes() / 1048576.0);
+            b1->set_extra_keep(nano_est_dsa_bytes);
+            planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
+            b1->set_extra_keep(0);
+        }
     }
     if (!planned && nano_b1 && moe_cache && moe_cache->partial()) {
         const size_t extra_freed = moe_cache->suspend();

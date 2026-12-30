@@ -325,6 +325,23 @@ static inline llama_moe_cache_mode llama_moe_boot_mode_after_rebuild(bool cache_
     return cache_left ? mode : LLAMA_MOE_CACHE_MODE_OFF;
 }
 
+// fork (B1 re-shrink): scale the kept slots of a partial loan down to about keep_bytes. A count never grows, so every
+// slot that stays was kept before. slot_bytes[g] is one slot of group g. Returns the number of slots left.
+static inline int64_t llama_moe_cache_shrink_kept(std::vector<int32_t> & keep_n, const std::vector<size_t> & slot_bytes,
+        size_t keep_bytes) {
+    size_t all = 0;
+    for (size_t g = 0; g < keep_n.size(); ++g) {
+        all += (size_t) keep_n[g]*slot_bytes[g];
+    }
+    const double f = all > 0 ? std::min(1.0, (double) keep_bytes/all) : 0.0;
+    int64_t n_left = 0;
+    for (size_t g = 0; g < keep_n.size(); ++g) {
+        keep_n[g] = std::min(keep_n[g], (int32_t) (f*keep_n[g]));
+        n_left += keep_n[g];
+    }
+    return n_left;
+}
+
 // Explicit total budget (--moe-cache-mib N) distribution across GPUs with water-filling surplus
 // redistribution: devices whose proportional share exceeds their host expert cap (or free VRAM cap
 // when known) pass their unused share to devices that still have uncached experts.

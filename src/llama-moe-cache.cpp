@@ -7031,6 +7031,48 @@ struct llama_moe_cache::impl {
         return before - el_mapped(one->buf.get());
     }
 
+    // fork (B1 re-shrink): while partial, drop more kept slots so that about keep_bytes stay mapped
+    size_t shrink_keep(size_t keep_bytes) {
+        og_exact_verify_cancel_all(); // it may lower keep_n while partial: read keep_n only after it
+        device * one = nullptr;
+        for (device & d : devices) {
+            if (d.ctx) {
+                one = &d; // a partial cache has one device
+            }
+        }
+        if (!is_partial || one == nullptr) {
+            return 0;
+        }
+        nowait_drain();
+        if (prefetch) {
+            prefetch->wait();
+        }
+        const og_guard og_lock = og_hold(true);
+        pp_fill_discard_pending();
+        std::vector<size_t> bytes;
+        for (const group & g : groups) {
+            bytes.push_back(slot_bytes(g));
+        }
+        const int64_t n_kept = llama_moe_cache_shrink_kept(keep_n, bytes, keep_bytes);
+        std::vector<size_t> off, len;
+        const char * base = (const char *) ggml_backend_buffer_get_base(one->buf.get());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].n_slots == 0) {
+                continue;
+            }
+            for (const ggml_tensor * bank : groups[ig].banks) {
+                off.push_back((size_t) ((const char *) bank->data - base));
+                len.push_back((size_t) keep_n[ig]*bank->nb[2]);
+            }
+        }
+        const size_t before = el_mapped(one->buf.get());
+        if (n_kept == 0 || !el_set(one->buf.get(), off.data(), len.data(), (int) off.size())) {
+            keep_n.clear();
+            return suspend_locked();
+        }
+        return before - el_mapped(one->buf.get());
+    }
+
     size_t kept_bytes() const {
         size_t res = 0;
         for (const device & d : devices) {
@@ -9000,6 +9042,10 @@ bool llama_moe_cache::elastic_capable() const {
 
 size_t llama_moe_cache::suspend_keep(size_t keep_bytes) {
     return pimpl->suspend_keep(keep_bytes);
+}
+
+size_t llama_moe_cache::shrink_keep(size_t keep_bytes) {
+    return pimpl->shrink_keep(keep_bytes);
 }
 
 bool llama_moe_cache::partial() const {
