@@ -25,6 +25,11 @@
 #include <functional>
 #include <float.h>
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 //
 // mtmd_model_loader
 //
@@ -3638,6 +3643,31 @@ struct mtmd_model_loader {
                     src_model = model.modality == MTMD_MODALITY_AUDIO     ? src->a.get()
                               : model.modality == MTMD_MODALITY_GEN_AUDIO ? src->gen_a.get() : src->v.get();
                 }
+#ifdef __linux__
+                if (src_model && src_model->buf && ggml_backend_buffer_is_host(src_model->buf.get())) {
+                    void * base = ggml_backend_buffer_get_base(src_model->buf.get());
+                    const size_t buf_size = ggml_backend_buffer_get_size(src_model->buf.get());
+                    const long ps_l = sysconf(_SC_PAGESIZE);
+                    if (base != nullptr && buf_size > 0 && ps_l > 0) {
+                        const size_t ps = (size_t) ps_l;
+                        const uintptr_t p0 = reinterpret_cast<uintptr_t>(base) & ~(ps - 1);
+                        const uintptr_t p1 = (reinterpret_cast<uintptr_t>(base) + buf_size + ps - 1) & ~(ps - 1);
+                        const size_t n_pages = (p1 - p0) / ps;
+                        std::vector<unsigned char> core(n_pages);
+                        if (mincore(reinterpret_cast<void *>(p0), p1 - p0, core.data()) == 0) {
+                            size_t n_res = 0;
+                            for (unsigned char c : core) {
+                                n_res += (c & 1u);
+                            }
+                            if (n_res * 20 < n_pages * 19) {
+                                LOG_INF("%s: skipping host projector copy (%.1f%% of %.1f MiB resident in RAM; reading file sequentially)\n",
+                                        __func__, 100.0 * (double) n_res / (double) n_pages, (double) buf_size / 1048576.0);
+                                src_model = nullptr;
+                            }
+                        }
+                    }
+                }
+#endif
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
